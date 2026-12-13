@@ -84,6 +84,12 @@ export const inverterFaultStatus = pgTable("inverter_fault_status", {
   faults: jsonb("faults").notNull(),
 }, table => [primaryKey({ columns: [table.siteId, table.deviceId] })]);
 
+export const historyRefresh = pgTable("history_refresh", {
+  siteId: integer("site_id").primaryKey().references(() => sites.id, { onDelete: "cascade" }),
+  sourceKey: text("source_key").notNull(),
+  refreshedAt: timestamp("refreshed_at", { withTimezone: true }).notNull(),
+});
+
 export const syncLeases = pgTable("sync_leases", {
   name: text("name").primaryKey(),
   ownerId: text("owner_id").notNull(),

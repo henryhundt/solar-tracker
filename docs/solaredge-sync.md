@@ -24,4 +24,4 @@ Energy values are Wh; quarter-hour power values are W. Keep the provider's offse
 
 Do not scrape arbitrary numbers from dashboard text. Such numbers may be lifetime totals, capacity, or unrelated metrics; they cannot be assigned a daily timestamp.
 
-After all API pages succeed, replace readings in the refreshed window atomically using the existing range replacement transaction. This avoids retaining old fallback totals or overlapping daily/quarter-hour representations in that window. If fetching or validation fails, leave existing readings unchanged. This does not repair data outside the refreshed window or windows for which the provider returns no measurements.
+After fetching all pages, reconcile measurements in one database transaction. Missing days and missing intervals retain their existing rows. Daily totals never overwrite finer measurements. Intervals can retire a fallback when they account for its energy or cover the full local day. See [history operations](history-operations.md).

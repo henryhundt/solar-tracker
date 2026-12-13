@@ -1,4 +1,4 @@
-import { parseLocalTimeInTimeZone, formatLocalTimeInTimeZone, formatDateTimeParts, getDateTimeParts } from "../provider-time";
+import { localDay, localNoon, parseLocalTimeInTimeZone, formatLocalTimeInTimeZone, formatDateTimeParts, getDateTimeParts } from "../provider-time";
 import type { InverterReading } from "@shared/inverters";
 import { getAlsoEnergyApiSiteId } from "@shared/alsoenergy";
 import type { Site } from "@shared/schema";
@@ -9,7 +9,7 @@ interface AlsoEnergyReading {
   siteId: number;
   timestamp: Date;
   energyWh: number;
-  powerW: number;
+  powerW: number | null;
 }
 
 interface AlsoEnergyAuthResponse {
@@ -188,7 +188,7 @@ export async function scrapeAlsoEnergy(
     fetchHardwareSnapshot(baseUrl, accessToken, parsedSiteId),
   ]);
 
-  const siteTimeZone = siteDetail.timeZone?.name || DEFAULT_SITE_TIMEZONE;
+  const siteTimeZone = siteDetail.timeZone?.name || site.timezone || DEFAULT_SITE_TIMEZONE;
   const normalizedWindow = normalizeHistoryWindowForBinData(requestedWindow, siteTimeZone);
   if (normalizedWindow === null) {
     console.log("[AlsoEnergy] Requested window does not include a completed hourly bin yet.");
@@ -607,12 +607,12 @@ function buildSummaryFallbackReadings(
   }
 
   if (yesterdayKwh > 0) {
-    const yesterdayNoon = new Date(todayNoon.getTime() - 24 * 60 * 60 * 1000);
+    const yesterdayNoon = localNoon(localDay(todayNoon, siteTimeZone, -1), siteTimeZone);
     readings.push({
       siteId: dbSiteId,
       timestamp: yesterdayNoon,
       energyWh: Math.round(yesterdayKwh * 1000),
-      powerW: Math.round((yesterdayKwh * 1000) / 12),
+      powerW: null,
     });
   }
 
@@ -621,7 +621,7 @@ function buildSummaryFallbackReadings(
       siteId: dbSiteId,
       timestamp: todayNoon,
       energyWh: Math.round(todayKwh * 1000),
-      powerW: nowKw > 0 ? Math.round(nowKw * 1000) : Math.round(todayKwh * 1000),
+      powerW: null,
     });
   }
 

@@ -1,5 +1,5 @@
 import type { InverterReading } from "@shared/inverters";
-import { formatLocalTimeInTimeZone, parseLocalTimeInTimeZone } from "../provider-time";
+import { localDay, localNoon, formatLocalTimeInTimeZone, parseLocalTimeInTimeZone } from "../provider-time";
 import type { Site } from "@shared/schema";
 import { getAlsoEnergyBrowserSiteKey } from "@shared/alsoenergy";
 import type { HistoryWindow } from "../history";
@@ -10,7 +10,7 @@ interface AlsoEnergyReading {
   siteId: number;
   timestamp: Date;
   energyWh: number;
-  powerW: number;
+  powerW: number | null;
 }
 
 interface PowerTrackChartPoint {
@@ -231,22 +231,19 @@ async function extractEnergyData(
   if (productionData) {
     const readings: AlsoEnergyReading[] = [];
 
-    const yesterday = new Date();
-    yesterday.setDate(yesterday.getDate() - 1);
-    yesterday.setHours(12, 0, 0, 0);
+    const yesterday = localNoon(localDay(new Date(), site.timezone, -1), site.timezone);
 
-    const today = new Date();
-    today.setHours(12, 0, 0, 0);
+    const today = localNoon(localDay(new Date(), site.timezone), site.timezone);
 
     if (typeof productionData.yesterday === "number" && productionData.yesterday > 0) {
       const energyWh = Math.round(productionData.yesterday * 1000);
-      readings.push({ siteId: site.id, timestamp: yesterday, energyWh, powerW: Math.round(energyWh / 12) });
+      readings.push({ siteId: site.id, timestamp: yesterday, energyWh, powerW: null });
       console.log(`[AlsoEnergy Browser] Yesterday: ${productionData.yesterday} kWh`);
     }
 
     if (typeof productionData.today === "number" && productionData.today > 0) {
       const energyWh = Math.round(productionData.today * 1000);
-      readings.push({ siteId: site.id, timestamp: today, energyWh, powerW: Math.round(energyWh / 12) });
+      readings.push({ siteId: site.id, timestamp: today, energyWh, powerW: null });
       console.log(`[AlsoEnergy Browser] Today so far: ${productionData.today} kWh`);
     }
 
@@ -260,11 +257,9 @@ async function extractEnergyData(
   console.log(`[AlsoEnergy Browser] Production API did not return data, falling back to DOM`);
   const dailyKwh = await extractDailyTotal(page);
   if (dailyKwh !== null) {
-    const yesterday = new Date();
-    yesterday.setDate(yesterday.getDate() - 1);
-    yesterday.setHours(12, 0, 0, 0);
+    const yesterday = localNoon(localDay(new Date(), site.timezone, -1), site.timezone);
     console.log(`[AlsoEnergy Browser] Got daily total from DOM: ${dailyKwh} Wh`);
-    return [{ siteId: site.id, timestamp: yesterday, energyWh: dailyKwh, powerW: Math.round(dailyKwh / 12) }];
+    return [{ siteId: site.id, timestamp: yesterday, energyWh: dailyKwh, powerW: null }];
   }
 
   console.log(`[AlsoEnergy Browser] No energy data found`);
@@ -302,9 +297,13 @@ async function fetchChartHistory(
 
   const readingsByTimestamp = new Map<number, AlsoEnergyReading>();
 
-  for (const chunk of chunkDateRange(normalizedWindow.startInclusive, normalizedWindow.endExclusive, CHART_HISTORY_DAYS)) {
-    const startDate = formatLocalDate(chunk.start);
-    const endDate = formatLocalDate(chunk.end);
+  for (const chunk of chunkDateRange(
+    new Date(localDay(normalizedWindow.startInclusive, site.timezone)),
+    new Date(localDay(new Date(+normalizedWindow.endExclusive - 1), site.timezone, 1)),
+    CHART_HISTORY_DAYS,
+  )) {
+    const startDate = chunk.start.toISOString().slice(0, 10);
+    const endDate = chunk.end.toISOString().slice(0, 10);
     console.log(`[AlsoEnergy Browser] Fetching chart history ${startDate} -> ${endDate} for ${site.name}`);
 
     const [dailyAnchorsChart, powerChart] = await Promise.all([
@@ -335,7 +334,8 @@ async function fetchChartHistory(
       site.id,
       dailyAnchorsChart,
       powerChart,
-      normalizedWindow
+      normalizedWindow,
+      site.timezone
     );
 
     for (const reading of chunkReadings) {
@@ -498,11 +498,12 @@ async function fetchPreferredPowerChart(
   });
 }
 
-function buildReadingsFromChartChunk(
+export function buildReadingsFromChartChunk(
   dbSiteId: number,
   dailyAnchorsChart: PowerTrackChartResponse,
   powerChart: PowerTrackChartResponse,
-  window: { startInclusive: Date; endExclusive: Date }
+  window: { startInclusive: Date; endExclusive: Date },
+  zone: string
 ): AlsoEnergyReading[] {
   const dayStarts = getDailyAnchorTimestamps(dailyAnchorsChart);
   const quarterHourSeries = getQuarterHourSeries(powerChart);
@@ -510,15 +511,30 @@ function buildReadingsFromChartChunk(
     return [];
   }
 
-  const daysAvailable = Math.min(dayStarts.length, Math.floor(quarterHourSeries.bins.length / QUARTERS_PER_DAY));
+  const hours = dayStarts.map(start => {
+    const next = parseLocalTimeInTimeZone(localDay(new Date(start), zone, 1) + "T00:00:00", zone);
+    return next ? (+next - start) / 3600000 : NaN;
+  });
+  const bins = quarterHourSeries.bins.length;
+  const elapsed = hours.every(h => [23,24,25].includes(h)) &&
+    bins === hours.reduce((n, h) => n + h * QUARTERS_PER_HOUR, 0);
+  const ambiguous = !elapsed && bins !== dayStarts.length * QUARTERS_PER_DAY;
   const readings: AlsoEnergyReading[] = [];
-
-  for (let dayIndex = 0; dayIndex < daysAvailable; dayIndex += 1) {
+  let offset = 0;
+  for (let dayIndex = 0; dayIndex < dayStarts.length; dayIndex += 1) {
     const dayStart = dayStarts[dayIndex];
-
-    for (let hourIndex = 0; hourIndex < HOURS_PER_DAY; hourIndex += 1) {
-      const quarterStart = dayIndex * QUARTERS_PER_DAY + hourIndex * QUARTERS_PER_HOUR;
+    const count = elapsed ? hours[dayIndex] : HOURS_PER_DAY;
+    const first = offset;
+    offset += count * QUARTERS_PER_HOUR;
+    // A padded transition day cannot be mapped unambiguously.
+    if (!elapsed && [23,25].includes(hours[dayIndex])) {
+      if (ambiguous) break;
+      continue;
+    }
+    for (let hourIndex = 0; hourIndex < count; hourIndex += 1) {
+      const quarterStart = first + hourIndex * QUARTERS_PER_HOUR;
       const hourBins = quarterHourSeries.bins.slice(quarterStart, quarterStart + QUARTERS_PER_HOUR);
+      if (hourBins.length !== QUARTERS_PER_HOUR) break;
       const validBins = hourBins.filter((value): value is number => typeof value === "number" && Number.isFinite(value));
 
       if (validBins.length === 0) {
@@ -691,36 +707,29 @@ function chunkDateRange(
 ): Array<{ start: Date; end: Date }> {
   const chunks: Array<{ start: Date; end: Date }> = [];
   const cursor = new Date(start);
-  cursor.setHours(0, 0, 0, 0);
+  cursor.setUTCHours(0, 0, 0, 0);
 
   const endBoundary = new Date(endExclusive);
-  endBoundary.setHours(0, 0, 0, 0);
+  endBoundary.setUTCHours(0, 0, 0, 0);
   if (endExclusive > endBoundary) {
-    endBoundary.setDate(endBoundary.getDate() + 1);
+    endBoundary.setUTCDate(endBoundary.getUTCDate() + 1);
   }
 
   while (cursor < endBoundary) {
     const chunkStart = new Date(cursor);
     const chunkEndExclusive = new Date(cursor);
-    chunkEndExclusive.setDate(chunkEndExclusive.getDate() + chunkDays);
+    chunkEndExclusive.setUTCDate(chunkEndExclusive.getUTCDate() + chunkDays);
     if (chunkEndExclusive > endBoundary) {
       chunkEndExclusive.setTime(endBoundary.getTime());
     }
 
     const chunkEnd = new Date(chunkEndExclusive);
-    chunkEnd.setDate(chunkEnd.getDate() - 1);
+    chunkEnd.setUTCDate(chunkEnd.getUTCDate() - 1);
     chunks.push({ start: chunkStart, end: chunkEnd });
     cursor.setTime(chunkEndExclusive.getTime());
   }
 
   return chunks;
-}
-
-function formatLocalDate(date: Date): string {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
 }
 
 async function extractDailyTotal(page: Page): Promise<number | null> {
