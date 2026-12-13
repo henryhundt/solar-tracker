@@ -1,3 +1,4 @@
+import { localDay, localNoon, parseLocalTimeInTimeZone } from "../provider-time";
 import type { Site } from "@shared/schema";
 import type { HistoryWindow } from "../history";
 import { fetchWithTimeout } from "../provider-http";
@@ -6,7 +7,7 @@ interface SolarEdgeReading {
   siteId: number;
   timestamp: Date;
   energyWh: number;
-  powerW: number;
+  powerW: number | null;
 }
 
 interface SolarEdgeEnergyResponse {
@@ -67,57 +68,48 @@ export async function scrapeSolarEdgeAPI(
   console.log(`[SolarEdge API] Starting scrape for ${site.name}`);
   console.log(`[SolarEdge API] Site ID: ${solarEdgeSiteId}`);
 
-  const defaultEnd = new Date();
-  defaultEnd.setHours(0, 0, 0, 0);
-  const defaultStart = new Date(defaultEnd);
-  defaultStart.setDate(defaultStart.getDate() - 1);
-
-  const start = historyWindow?.start ?? defaultStart;
-  const end = historyWindow?.end ?? defaultEnd;
+  const zone = site.timezone;
+  const endInstant = historyWindow?.end ?? new Date();
+  // Use UTC only for calendar arithmetic. The provider takes site dates.
+  const start = new Date(historyWindow ? localDay(historyWindow.start, zone) : localDay(endInstant, zone, -1));
+  const end = new Date(localDay(endInstant, zone));
   const readingsByTimestamp = new Map<number, SolarEdgeReading>();
 
   for (const chunk of chunkDateRange(start, end, SOLAREDGE_CHUNK_DAYS)) {
-    const startDate = formatDate(chunk.start);
-    const endDate = formatDate(chunk.end);
-    const energyData = await fetchEnergyData(solarEdgeSiteId, apiKey, startDate, endDate);
-
-    let addedHourly = 0;
-    if (energyData.energy?.values) {
-      for (const value of energyData.energy.values) {
-        if (value.date && value.value !== null) {
-          const timestamp = parseDateTime(value.date);
-          readingsByTimestamp.set(timestamp.getTime(), {
-            siteId: site.id,
-            timestamp,
-            energyWh: value.value,
-            powerW: value.value,
-          });
-          addedHourly += 1;
-        }
-      }
+    const from = chunk.start.toISOString().slice(0, 10);
+    const to = chunk.end.toISOString().slice(0, 10);
+    const hourly = await fetchEnergyData(solarEdgeSiteId, apiKey, from, to);
+    const days = new Set<string>();
+    const seen = new Set<string>();
+    for (const point of energyValues(hourly, "HOUR")) {
+      if (point.value === null) continue;
+      const wall = point.date.replace(" ", "T");
+      const timestamp = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(wall)
+        ? new Date(wall)
+        : parseLocalTimeInTimeZone(wall, zone, seen.has(wall) ? "last" : "first");
+      seen.add(wall);
+      if (!timestamp && point.value === 0) continue; // Zero placeholder in a skipped spring hour.
+      if (!timestamp || !Number.isFinite(timestamp.getTime())) throw new Error("Invalid SolarEdge hourly timestamp");
+      const day = localDay(timestamp, zone);
+      if (day < from || day > to || timestamp > endInstant) continue;
+      days.add(day);
+      readingsByTimestamp.set(timestamp.getTime(), {
+        siteId: site.id, timestamp, energyWh: point.value, powerW: point.value,
+      });
     }
 
-    if (addedHourly > 0) {
-      continue;
-    }
-
-    console.log(`[SolarEdge API] No hourly data for ${startDate} to ${endDate}, fetching daily energy...`);
-    const dailyEnergy = await fetchDailyEnergy(solarEdgeSiteId, apiKey, startDate, endDate);
-
-    if (dailyEnergy.energy?.values) {
-      for (const value of dailyEnergy.energy.values) {
-        if (value.date && value.value !== null) {
-          const timestamp = new Date(value.date);
-          timestamp.setHours(12, 0, 0, 0);
-
-          readingsByTimestamp.set(timestamp.getTime(), {
-            siteId: site.id,
-            timestamp,
-            energyWh: value.value,
-            powerW: Math.round(value.value / 12),
-          });
-        }
-      }
+    const span = (chunk.end.getTime() - chunk.start.getTime()) / 86400000 + 1;
+    if (days.size === span) continue;
+    const daily = await fetchDailyEnergy(solarEdgeSiteId, apiKey, from, to);
+    for (const point of energyValues(daily, "DAY")) {
+      if (point.value === null) continue;
+      const day = point.date.slice(0, 10);
+      if (days.has(day) || day < from || day > to) continue;
+      const timestamp = localNoon(day, zone);
+      if (timestamp > endInstant) continue;
+      readingsByTimestamp.set(timestamp.getTime(), {
+        siteId: site.id, timestamp, energyWh: point.value, powerW: null,
+      });
     }
   }
 
@@ -192,36 +184,29 @@ async function buildSolarEdgeApiErrorMessage(response: Response): Promise<string
   return `SolarEdge API error ${response.status}: ${detail}`;
 }
 
-function formatDate(date: Date): string {
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
-}
-
-function parseDateTime(dateStr: string): Date {
-  if (dateStr.includes(" ")) {
-    const [datePart, timePart] = dateStr.split(" ");
-    const [year, month, day] = datePart.split("-").map(Number);
-    const [hour, minute, second] = timePart.split(":").map(Number);
-    return new Date(year, month - 1, day, hour, minute, second || 0);
+function energyValues(data: SolarEdgeEnergyResponse, resolution: string) {
+  const energy = data?.energy;
+  if (!Array.isArray(energy?.values) || (energy.timeUnit && energy.timeUnit !== resolution)
+      || (energy.unit && energy.unit.toLowerCase() !== "wh")
+      || energy.values.some(row => typeof row?.date !== "string"
+        || (row.value !== null && (!Number.isFinite(row.value) || row.value < 0)))) {
+    throw new Error("Invalid SolarEdge energy response");
   }
-  
-  return new Date(dateStr);
+  return energy.values;
 }
 
 function chunkDateRange(start: Date, end: Date, chunkDays: number): Array<{ start: Date; end: Date }> {
   const chunks: Array<{ start: Date; end: Date }> = [];
   let cursor = new Date(start);
-  cursor.setHours(0, 0, 0, 0);
+  cursor.setUTCHours(0, 0, 0, 0);
 
   const endBoundary = new Date(end);
-  endBoundary.setHours(0, 0, 0, 0);
+  endBoundary.setUTCHours(0, 0, 0, 0);
 
   while (cursor <= endBoundary) {
     const chunkStart = new Date(cursor);
     const chunkEnd = new Date(cursor);
-    chunkEnd.setDate(chunkEnd.getDate() + chunkDays - 1);
+    chunkEnd.setUTCDate(chunkEnd.getUTCDate() + chunkDays - 1);
     if (chunkEnd > endBoundary) {
       chunkEnd.setTime(endBoundary.getTime());
     }
@@ -229,7 +214,7 @@ function chunkDateRange(start: Date, end: Date, chunkDays: number): Array<{ star
     chunks.push({ start: chunkStart, end: chunkEnd });
 
     cursor = new Date(chunkEnd);
-    cursor.setDate(cursor.getDate() + 1);
+    cursor.setUTCDate(cursor.getUTCDate() + 1);
   }
 
   return chunks;

@@ -41,8 +41,10 @@ export async function scrapeEGauge(
   const defaultStart = new Date(defaultEnd);
   defaultStart.setDate(defaultStart.getDate() - 1);
 
-  const startTs = Math.floor((historyWindow?.start ?? defaultStart).getTime() / 1000);
-  const endTs = Math.floor((historyWindow?.end ?? defaultEnd).getTime() / 1000);
+  // Keep the hourly grid independent of scheduler jitter.
+  const hour = (date: Date) => Math.floor(date.getTime() / 3600000) * 3600;
+  const startTs = hour(historyWindow?.start ?? defaultStart);
+  const endTs = hour(historyWindow?.end ?? defaultEnd);
   const readingsByTimestamp = new Map<number, EGaugeReading>();
 
   for (const chunk of chunkHistoryWindow(startTs, endTs, EGAUGE_HISTORY_CHUNK_HOURS)) {
@@ -59,7 +61,8 @@ export async function scrapeEGauge(
       history.ranges ?? [],
       DEFAULT_HISTORY_DELTA_SECONDS,
       chunk.startTs,
-      chunk.endTs
+      chunk.endTs,
+      selectedRegisterIds.length
     );
 
     for (const reading of chunkReadings) {
@@ -126,7 +129,8 @@ function buildHourlyReadings(
   ranges: HistoricalRange[],
   expectedDeltaSeconds: number,
   windowStartTs?: number,
-  windowEndTs?: number
+  windowEndTs?: number,
+  expectedColumns?: number
 ): EGaugeReading[] {
   const readingsByTimestamp = new Map<number, EGaugeReading>();
 
@@ -145,7 +149,9 @@ function buildHourlyReadings(
     for (let newerIndex = rows.length - 2; newerIndex >= 0; newerIndex -= 1) {
       const newerRow = rows[newerIndex];
       const olderRow = rows[newerIndex + 1];
-      if (!newerRow || !olderRow) {
+      if (!newerRow || !olderRow || newerRow.length !== expectedColumns || olderRow.length !== expectedColumns
+        || newerRow.some(value => toFiniteNumber(value) === null)
+        || olderRow.some(value => toFiniteNumber(value) === null)) {
         continue;
       }
 

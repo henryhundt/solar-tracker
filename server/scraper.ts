@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { InverterFaultSnapshot, InverterReading } from "@shared/inverters";
 import { saveInverterFaults, saveInverterReadings } from "./inverters";
 import { readEGaugeInverters, readSolarEdgeInverters } from "./scrapers/inverter-power";
@@ -50,7 +51,12 @@ export async function scrapeClaimedSite(currentSite: Site): Promise<ScraperResul
   try {
     console.log(`Starting scrape for site: ${currentSite.name} (${currentSite.scraperType})`);
     const readingBounds = await storage.getReadingBounds(currentSite.id);
-    const historyWindow = buildIncrementalHistoryWindow(readingBounds);
+    const sourceKey = createHash("sha256").update(JSON.stringify([
+      currentSite.scraperType, currentSite.siteIdentifier, currentSite.timezone,
+      currentSite.url, currentSite.providerConfig, currentSite.credentialKey,
+    ])).digest("hex");
+    const refreshed = await storage.lastRefresh(currentSite.id, sourceKey);
+    const historyWindow = buildIncrementalHistoryWindow(readingBounds, new Date(), refreshed);
 
     let username = currentSite.username;
     let password = currentSite.password;
@@ -131,23 +137,10 @@ export async function scrapeClaimedSite(currentSite: Site): Promise<ScraperResul
         throw new Error(`Unsupported scraper type: ${String(currentSite.scraperType)}`);
     }
 
-    if (readings.length > 0) {
-      if (currentSite.scraperType === "egauge" || currentSite.scraperType === "solaredge_browser") {
-        const replacement = await storage.replaceReadingsInRange(
-          currentSite.id,
-          historyWindow.start,
-          historyWindow.end,
-          readings,
-        );
-        if (replacement.deletedCount > 0) {
-          console.log(`Replaced ${replacement.deletedCount} existing ${currentSite.scraperType} reading(s) in the refreshed window for ${currentSite.name}`);
-        }
-        console.log(`Stored ${replacement.readings.length} reading(s) for ${currentSite.name} in one transaction`);
-      } else {
-        const savedReadings = await storage.upsertReadings(readings);
-        console.log(`Stored ${savedReadings.length} reading(s) for ${currentSite.name} (inserted new rows or refreshed existing timestamps)`);
-      }
-    }
+    const full = +historyWindow.start === +getHourlyHistoryCutoff(historyWindow.end);
+    const summaryOnly = currentSite.scraperType === "alsoenergy" && readings.every(row => row.powerW === null);
+    const stored = await storage.saveHistory(currentSite, readings, full && !summaryOnly ? sourceKey : undefined);
+    console.log(`Stored ${stored} production readings for site ${currentSite.id}`);
 
     try {
       if (currentSite.scraperType === "solaredge_api" && apiKey) {
@@ -182,7 +175,7 @@ export async function scrapeClaimedSite(currentSite: Site): Promise<ScraperResul
       lastError: null
     });
 
-    return { success: true, readingsCount: readings.length };
+    return { success: true, readingsCount: stored };
 
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : "Unknown error";

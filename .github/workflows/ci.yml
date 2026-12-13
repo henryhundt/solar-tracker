@@ -67,5 +67,10 @@ jobs:
           DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/solar_tracker_test
         run: npm run migrate && npm run migrate
 
+      - name: History transaction tests
+        env:
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/solar_tracker_test
+        run: node --import tsx --test tests/integration/*.test.ts
+
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=high

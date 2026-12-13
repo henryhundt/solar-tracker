@@ -3,12 +3,14 @@ import {
   sites,
   readings,
   syncLeases,
+  historyRefresh,
   type Site,
   type InsertSite,
   type Reading,
   type InsertReading
 } from "@shared/schema";
-import { eq, ne, desc, asc, and, or, gte, lte, lt, sql, isNull, isNotNull } from "drizzle-orm";
+import { reconcile } from "./reconcile";
+import { inArray, eq, ne, desc, asc, and, or, gte, lte, lt, sql, isNull, isNotNull } from "drizzle-orm";
 import { decryptSiteCredentials, encryptSiteCredentials } from "./credentials";
 
 export interface SiteFilters {
@@ -37,11 +39,6 @@ export interface DashboardSummary {
   dailyEnergy: DashboardDailyEnergyRow[];
 }
 
-export interface ReadingReplacementResult {
-  deletedCount: number;
-  readings: Reading[];
-}
-
 export interface IStorage {
   // Sites
   getSites(filters?: SiteFilters): Promise<Site[]>;
@@ -64,12 +61,8 @@ export interface IStorage {
   getDashboardSummary(from: Date): Promise<DashboardSummary>;
   addReadings(readings: InsertReading[]): Promise<Reading[]>;
   upsertReadings(readings: InsertReading[]): Promise<Reading[]>;
-  replaceReadingsInRange(
-    siteId: number,
-    from: Date,
-    to: Date,
-    newReadings: InsertReading[],
-  ): Promise<ReadingReplacementResult>;
+  lastRefresh(siteId: number, sourceKey: string): Promise<Date | null>;
+  saveHistory(site: Site, rows: InsertReading[], refreshKey?: string): Promise<number>;
   getLastReading(siteId: number): Promise<Reading | undefined>;
   getReadingBounds(siteId: number): Promise<ReadingBounds>;
   pruneReadingsBefore(siteId: number, cutoff: Date): Promise<number>;
@@ -253,40 +246,49 @@ export class DatabaseStorage implements IStorage {
       .returning();
   }
 
-  async replaceReadingsInRange(
-    siteId: number,
-    from: Date,
-    to: Date,
-    newReadings: InsertReading[],
-  ): Promise<ReadingReplacementResult> {
-    return db.transaction(async (tx) => {
-      const deleted = await tx.delete(readings)
-        .where(and(
-          eq(readings.siteId, siteId),
-          gte(readings.timestamp, from),
-          lte(readings.timestamp, to),
-        ))
-        .returning({ id: readings.id });
+  async lastRefresh(siteId: number, sourceKey: string) {
+    const [result] = await db.select().from(historyRefresh).where(and(
+      eq(historyRefresh.siteId, siteId), eq(historyRefresh.sourceKey, sourceKey)));
+    return result?.refreshedAt ?? null;
+  }
 
-      if (newReadings.length === 0) {
-        return { deletedCount: deleted.length, readings: [] };
+  async saveHistory(site: Site, rows: InsertReading[], refreshKey?: string) {
+    if (!rows.length || rows.some(row => row.siteId !== site.id || !Number.isFinite(+row.timestamp)
+      || !Number.isFinite(row.energyWh) || row.energyWh < 0)) {
+      throw new Error("Missing or invalid production history");
+    }
+    return db.transaction(async tx => {
+      const [locked] = await tx.select({ id: sites.id }).from(sites)
+        .where(and(eq(sites.id, site.id), isNull(sites.archivedAt))).for("update");
+      if (!locked) throw new Error("Site unavailable during sync");
+      let writes = rows;
+      if (["solaredge_api", "solaredge_browser", "alsoenergy", "egauge"].includes(site.scraperType)) {
+        const times = rows.map(row => +row.timestamp);
+        // Include both boundary days in full, even across DST transitions.
+        const previous = await tx.select().from(readings).where(and(eq(readings.siteId, site.id),
+          gte(readings.timestamp, new Date(Math.min(...times) - 26 * 3600000)),
+          lte(readings.timestamp, new Date(Math.max(...times) + 26 * 3600000))));
+        const firstScan = site.scraperType === "solaredge_api" && !!refreshKey &&
+          !(await tx.select().from(historyRefresh).where(eq(historyRefresh.siteId, site.id))).length;
+        const plan = reconcile(site, previous, rows, firstScan);
+        writes = plan.writes;
+        if (plan.remove.length) {
+          await tx.delete(readings).where(and(eq(readings.siteId, site.id), inArray(readings.id, plan.remove)));
+        }
       }
-
-      const savedReadings = await tx.insert(readings)
-        .values(newReadings)
-        .onConflictDoUpdate({
+      // Keep each insert below PostgreSQL's bind parameter limit.
+      for (let i = 0; i < writes.length; i += 2000) {
+        await tx.insert(readings).values(writes.slice(i, i + 2000)).onConflictDoUpdate({
           target: [readings.siteId, readings.timestamp],
-          set: {
-            energyWh: sql`excluded.energy_wh`,
-            powerW: sql`excluded.power_w`,
-          },
-        })
-        .returning();
-
-      return {
-        deletedCount: deleted.length,
-        readings: savedReadings,
-      };
+          set: { energyWh: sql`excluded.energy_wh`, powerW: sql`excluded.power_w` },
+        });
+      }
+      if (refreshKey && writes.length) {
+        const values = { siteId: site.id, sourceKey: refreshKey, refreshedAt: new Date() };
+        await tx.insert(historyRefresh).values(values)
+          .onConflictDoUpdate({ target: historyRefresh.siteId, set: values });
+      }
+      return writes.length;
     });
   }
 
