@@ -24,6 +24,8 @@ export function smaFaultSnapshots(events: Event[], plantId: string, devices: Map
   }
   return Array.from(devices, ([id, name]) => ({
     deviceId: `sma/${id}`, name, checkedAt, complete: false,
+    resolvedCodes: Array.from(latest.values()).filter(event => String(event.deviceId) === id
+      && event.eventTypeExtension === "Outgoing").map(event => String(event.messageId)),
     faults: Array.from(latest.values()).filter(event => String(event.deviceId) === id && event.eventTypeExtension === "Incoming"
       && ["Warn", "Error"].includes(event.traceLevel)).map(event => ({
       code: String(event.messageId), description: event.traceLevel === "Warn" ? "SMA warning" : "SMA error",

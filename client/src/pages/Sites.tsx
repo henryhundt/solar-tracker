@@ -18,7 +18,7 @@ import { parseEGaugeProviderConfig } from "@shared/egauge";
 import { type PublicSite } from "@shared/schema";
 import { Layout } from "@/components/Layout";
 import { StatusBadge } from "@/components/StatusBadge";
-import { getSyncHealth, siteNeedsReview } from "@/lib/site-health";
+import { productionAlert, siteNeedsReview } from "@/lib/site-health";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardFooter, CardHeader } from "@/components/ui/card";
@@ -174,7 +174,7 @@ function SiteDetails({ site, archived }: { site: PublicSite; archived?: boolean 
           <DetailTile
             label="Status"
             value={
-              <StatusBadge
+              <StatusBadge health={site.health}
                 status={site.status as "idle" | "scraping" | "error"}
                 lastError={site.lastError}
                 lastSyncedAt={site.lastSyncedAt}
@@ -290,8 +290,7 @@ export default function Sites() {
     .sort((a, b) => new Date(b.archivedAt || 0).getTime() - new Date(a.archivedAt || 0).getTime());
   const now = new Date();
   const sitesNeedingAttention = activeSites.filter((site) => siteNeedsReview(site, now)).length;
-  const staleSitesCount = activeSites.filter((site) => getSyncHealth(site.lastSyncedAt, now) === "stale").length;
-  const unsyncedSitesCount = activeSites.filter((site) => getSyncHealth(site.lastSyncedAt, now) === "never").length;
+  const productionIssues = activeSites.filter(site => productionAlert(site.health)).length;
 
   const handleSyncSite = (siteId: number, isBlocked: boolean) => {
     if (isBlocked || syncClickLocksRef.current.has(siteId)) {
@@ -371,7 +370,7 @@ export default function Sites() {
               value={sitesNeedingAttention}
               description={
                 sitesNeedingAttention > 0
-                  ? `${staleSitesCount} stale sync${staleSitesCount === 1 ? "" : "s"}${unsyncedSitesCount > 0 ? `, ${unsyncedSitesCount} not synced yet` : ""}.`
+                  ? `${productionIssues} with missing or stale production. Check site status for sync errors.`
                   : "All active portals are currently healthy and recently synced."
               }
             />

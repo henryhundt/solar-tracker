@@ -12,7 +12,7 @@ function isDeviceWidget(response: Response, path: string, deviceId: string, plan
       : url.searchParams.get("componentId") === deviceId && url.searchParams.get("type") === "PvProduction");
 }
 
-export async function readSmaInverters(page: Page, plantId: string, save: (rows: InverterReading[]) => Promise<void>, saveFaults?: (rows: InverterFaultSnapshot[]) => Promise<void>) {
+export async function readSmaInverters(page: Page, plantId: string, save: (rows: InverterReading[]) => Promise<void>, saveFaults?: (rows: InverterFaultSnapshot[]) => Promise<void>, unavailable?: () => void) {
   await page.getByRole("button", { name: "Select Device", exact: true }).click();
   const links = page.locator(`a[href^="/${plantId},"][href$="/dashboard"]`);
   await links.first().waitFor({ timeout: 10000 });
@@ -34,6 +34,7 @@ export async function readSmaInverters(page: Page, plantId: string, save: (rows:
       await save([{ deviceId: `sma/${deviceId}`, name: info.name || `Inverter ${deviceId}`,
         timestamp: new Date(gauge.timestamp).toISOString(), powerW: gauge.value }]);
     } catch {
+      unavailable?.();
       console.warn(`[SMA] Device ${deviceId} power unavailable`);
     }
   }

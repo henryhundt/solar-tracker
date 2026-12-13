@@ -1,13 +1,16 @@
+import type { SiteHealth } from "@shared/schema";
 import { cn } from "@/lib/utils";
-import { getSyncHealth } from "@/lib/site-health";
+import { getSyncHealth, productionAlert } from "@/lib/site-health";
 
 interface StatusBadgeProps {
   status: "idle" | "scraping" | "error";
+  health?: SiteHealth;
   lastError?: string | null;
   lastSyncedAt?: Date | string | null;
 }
 
-export function StatusBadge({ status, lastError, lastSyncedAt }: StatusBadgeProps) {
+export function StatusBadge({ status, lastError, lastSyncedAt, health }: StatusBadgeProps) {
+  const alert = lastSyncedAt ? productionAlert(health) : null;
   const syncHealth = getSyncHealth(lastSyncedAt);
   const config = {
     fresh: {
@@ -41,6 +44,8 @@ export function StatusBadge({ status, lastError, lastSyncedAt }: StatusBadgeProp
     ? config.error
     : status === "scraping"
     ? config.scraping
+    : alert
+    ? { ...config.stale, label: alert }
     : syncHealth === "stale"
     ? config.stale
     : syncHealth === "never"
@@ -58,6 +63,13 @@ export function StatusBadge({ status, lastError, lastSyncedAt }: StatusBadgeProp
         <div className={cn("w-1.5 h-1.5 rounded-full", current.dotClass)} />
         {current.label}
       </div>
+      {alert && health && (
+        <span className="text-xs leading-4 text-amber-800 dark:text-amber-300">
+          {alert === "No recent generation"
+            ? `Latest reading ${health.lastReadingDay}. Last positive day ${health.lastProductionDay ?? "unknown"}.`
+            : health.lastReadingDay ? `Last reading ${health.lastReadingDay}. No recent data from the portal.` : "No measurements on file."}
+        </span>
+      )}
       {status === "error" && lastError && (
         <span className="max-w-[220px] text-xs leading-4 text-rose-600 truncate" title={lastError}>
           {lastError}

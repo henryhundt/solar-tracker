@@ -38,7 +38,7 @@ export async function loginSma(page: Page, username: string, password: string, t
   }
 }
 
-export async function scrapeSmaBrowser(site: Site, username: string, password: string, window: HistoryWindow, saveInverters?: (rows: InverterReading[]) => Promise<void>, saveFaults?: (rows: InverterFaultSnapshot[]) => Promise<void>): Promise<SmaReading[]> {
+export async function scrapeSmaBrowser(site: Site, username: string, password: string, window: HistoryWindow, saveInverters?: (rows: InverterReading[]) => Promise<void>, saveFaults?: (rows: InverterFaultSnapshot[]) => Promise<void>, unavailable?: () => void): Promise<SmaReading[]> {
   const id = smaSiteIdSchema.parse(site.siteIdentifier);
   const browser = await launchScraperChromium();
   try {
@@ -55,7 +55,7 @@ export async function scrapeSmaBrowser(site: Site, username: string, password: s
     try {
       const readings = await readSmaHistoryWithRecovery(page, site, window, id);
       if (saveInverters) {
-        await readSmaInverters(page, id, saveInverters, saveFaults).catch(() => console.warn(`[SMA] Device inventory unavailable for site ${site.id}`));
+        await readSmaInverters(page, id, saveInverters, saveFaults, unavailable).catch(() => { unavailable?.(); console.warn(`[SMA] Device inventory unavailable for site ${site.id}`); });
       }
       return readings;
     } catch {

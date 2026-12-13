@@ -1,3 +1,4 @@
+import { siteHealth } from "./site-health";
 import { inverterHistory, latestInverterReadings, saveInverterFaults, saveInverterReadings } from "./inverters";
 import { inverterFaultSnapshotSchema, inverterReadingSchema } from "@shared/inverters";
 import { validateSmaSite } from "@shared/sma";
@@ -130,13 +131,14 @@ export async function registerRoutes(
     const sites = await storage.getSites({
       includeArchived: input?.includeArchived ?? false,
     });
-    res.json(sites.map(serializeSite));
+    const health = await siteHealth(sites.map(site => site.id));
+    res.json(sites.map(site => ({ ...serializeSite(site), health: health.get(site.id) })));
   });
 
   app.get(api.sites.get.path, async (req, res) => {
     const site = await storage.getSite(Number(req.params.id));
     if (!site) return res.status(404).json({ message: "Site not found" });
-    res.json(serializeSite(site));
+    res.json({ ...serializeSite(site), health: (await siteHealth([site.id])).get(site.id) });
   });
 
   app.post(api.sites.create.path, async (req, res) => {
@@ -166,7 +168,8 @@ export async function registerRoutes(
 
       const mergedInput = mergeSiteUpdate(existing, input);
       validateSmaSite({ ...existing, ...mergedInput });
-      const updated = await storage.updateSite(id, mergedInput);
+      const updated = await storage.editIdleSite(id, mergedInput);
+      if (!updated) return res.status(409).json({ message: "A sync is running. Save your changes when it finishes." });
       res.json(serializeSite(updated));
     } catch (err) {
       if (err instanceof z.ZodError) {

@@ -53,6 +53,7 @@ export async function scrapeSolarEdgeBrowser(
   historyWindow?: HistoryWindow,
   saveInverters?: (rows: InverterReading[]) => Promise<void>,
   saveFaults?: (rows: InverterFaultSnapshot[]) => Promise<void>,
+  unavailable?: () => void,
 ): Promise<SolarEdgeReading[]> {
   console.log(`[SolarEdge Browser] Starting browser scrape for ${site.name}`);
   
@@ -76,16 +77,19 @@ export async function scrapeSolarEdgeBrowser(
     // Only timestamped provider measurements are valid readings. Never infer
     // daily production from unrelated numbers in rendered dashboard text.
     const request = await solarEdgeSessionRequest(page);
+    // Device diagnostics are still useful when the energy feed is empty.
+    if (saveInverters) {
+      await readSolarEdgeBrowserInverters(request, browserSite.siteId, site.timezone, saveInverters, new Date(), saveFaults)
+        .catch(() => { unavailable?.(); console.warn(`[SolarEdge] Device power unavailable for site ${site.id}`); });
+    }
+
     const readings = await extractEnergyDataFromDashboardApis(
       request, site, browserSite.siteId, historyWindow,
     );
-
-    if (saveInverters) {
-      await readSolarEdgeBrowserInverters(request, browserSite.siteId, site.timezone, saveInverters, new Date(), saveFaults)
-        .catch(() => console.warn(`[SolarEdge] Device power unavailable for site ${site.id}`));
-    }
-
     const filteredReadings = filterReadingsToWindow(readings, historyWindow);
+    const last = filteredReadings.at(-1)?.timestamp.toISOString() ?? "none";
+    const generated = filteredReadings.filter(row => row.energyWh > 0).at(-1)?.timestamp.toISOString() ?? "none";
+    console.log(`[SolarEdge] Site ${site.id} latest measurement ${last}, latest positive ${generated}`);
     
     if (historyWindow && historyWindow.start < new Date(Date.now() - SOLAREDGE_BROWSER_HIGH_RES_DAYS * 24 * 60 * 60 * 1000)) {
       console.log("[SolarEdge Browser] Older browser history is sourced from daily dashboard totals; recent production uses quarter-hour dashboard power data.");
@@ -301,7 +305,7 @@ export async function extractEnergyDataFromDashboardApis(
   request: SolarEdgeRequest,
   site: Site,
   solarEdgeSiteId: string,
-  historyWindow?: HistoryWindow
+  historyWindow?: HistoryWindow,
 ): Promise<SolarEdgeReading[]> {
   const requestedWindow = historyWindow ?? buildDefaultSolarEdgeBrowserWindow();
   // Provider query dates are site-local calendar days, independent of server TZ.
@@ -337,8 +341,33 @@ export async function extractEnergyDataFromDashboardApis(
       end
     );
 
+    const sampled = new Set<string>();
     for (const reading of powerReadings) {
+      sampled.add(formatDate(siteCalendarDate(reading.timestamp, site.timezone)));
       readingsByTimestamp.set(reading.timestamp.getTime(), reading);
+    }
+    // Cross-check completed days with no interval measurements. Never mix
+    // resolutions or treat a reported zero as a gap.
+    if (highResolutionStart < end) {
+      const lastComplete = new Date(+end - 86400000);
+      const missing = new Set<string>();
+      for (let day = +highResolutionStart; day < +end; day += 86400000) {
+        const label = formatDate(new Date(day));
+        if (!sampled.has(label)) missing.add(label);
+      }
+      if (missing.size) {
+        const daily = await fetchSolarEdgeDailyDashboardReadings(request, site.id, solarEdgeSiteId,
+          highResolutionStart, lastComplete);
+        let recovered = 0;
+        for (const reading of daily) {
+          const label = formatDate(siteCalendarDate(reading.timestamp, site.timezone));
+          if (missing.delete(label)) {
+            readingsByTimestamp.set(+reading.timestamp, reading);
+            recovered++;
+          }
+        }
+        console.log(`[SolarEdge] Site ${site.id} missing interval days: ${missing.size + recovered}, daily totals found: ${recovered}`);
+      }
     }
   }
 

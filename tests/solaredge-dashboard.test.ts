@@ -15,6 +15,7 @@ test('dashboard history uses bounded daily chunks and repeated measurement param
   const result=await extractEnergyDataFromDashboardApis(fixture(url=>{
     urls.push(url);
     const day=url.searchParams.get('start-date');
+    if(url.pathname.includes('/energy/') && urls.some(u=>u.pathname.includes('/power/')))return {chart:{measurements:[]}};
     if(url.pathname.includes('/energy/'))return {chart:{measurements:[{measurementTime:`${day}T00:00:00-06:00`,production:1234}]}};
     return {measurements:[{measurementTime:`${day}T12:00:00-05:00`,production:1.5}]};
   }),site,'749000',window);
@@ -32,12 +33,12 @@ test('dashboard history uses bounded daily chunks and repeated measurement param
   assert.equal(result[0].energyWh,1234);
   assert.equal(result[0].powerW,null);
   assert.equal(result.at(-1)?.energyWh,0.375);
-  assert.deepEqual(urls.at(-1)?.searchParams.getAll('measurement-types'),['production','storage-charge-level']);
+  assert.deepEqual(urls.find(url=>url.pathname.includes('/power/'))?.searchParams.getAll('measurement-types'),['production','storage-charge-level']);
 });
 
 const recent={start:new Date('2026-09-07T05:00:00Z'),end:new Date('2026-09-10T04:59:59Z')};
 test('zero production is a reading; null production is not',async()=>{
-  const result=await extractEnergyDataFromDashboardApis(fixture(()=>({measurements:[
+  const result=await extractEnergyDataFromDashboardApis(fixture(url=>url.pathname.includes("/energy/")?{chart:{measurements:[]}}:({measurements:[
     {measurementTime:'2026-09-08T00:00:00-05:00',production:null},
     {measurementTime:'2026-09-08T00:15:00-05:00',production:0},
   ]})),site,'749000',recent);
@@ -45,7 +46,7 @@ test('zero production is a reading; null production is not',async()=>{
   assert.equal(result[0].timestamp.toISOString(),'2026-09-08T05:15:00.000Z');
 });
 test('missing production fails instead of inventing a daily total',async()=>{
-  await assert.rejects(extractEnergyDataFromDashboardApis(fixture(()=>({measurements:[{measurementTime:'2026-09-08T00:00:00-05:00',production:null}]})),site,'749000',recent),/no production measurements/);
+  await assert.rejects(extractEnergyDataFromDashboardApis(fixture(url=>url.pathname.includes("/energy/")?{chart:{measurements:[]}}:({measurements:[{measurementTime:'2026-09-08T00:00:00-05:00',production:null}]})),site,'749000',recent),/no production measurements/);
 });
 for(const body of [{}, {measurements:[{measurementTime:'bad',production:100}]},{measurements:[{measurementTime:'2026-09-08T00:00:00',production:100}]},{measurements:[{measurementTime:'2026-09-08T00:00:00Z',production:-10}]},{measurements:[{measurementTime:'2026-09-08T00:00:00Z',production:'100'}]}]){
   test(`rejects invalid measurement schema ${JSON.stringify(body)}`,async()=>{

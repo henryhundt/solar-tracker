@@ -167,6 +167,7 @@ export async function scrapeAlsoEnergy(
   _apiKey?: string | null,
   historyWindow?: HistoryWindow,
   onInverters?: (rows: InverterReading[]) => Promise<void>,
+  unavailable?: () => void,
 ): Promise<AlsoEnergyReading[]> {
   console.log(`[AlsoEnergy] Starting API scrape for ${site.name}`);
 
@@ -223,8 +224,10 @@ export async function scrapeAlsoEnergy(
             }
           }
         }
+        if (hardware.some(device => !rows.some(row => row.deviceId === `alsoenergy/${device.id}`))) unavailable?.();
         await onInverters(rows);
       } catch {
+        unavailable?.();
         console.warn(`[AlsoEnergy] Inverter telemetry unavailable for site ${site.id}`);
       }
     }
