@@ -75,9 +75,10 @@ export function useSites(options: UseSitesOptions = {}) {
     },
     refetchInterval: (query) => {
       const sites = query.state.data;
-      return Array.isArray(sites) && sites.some((site) => site.status === "scraping") ? SYNC_POLL_INTERVAL_MS : false;
+      return Array.isArray(sites) && sites.some((site) => site.status === "scraping") ? SYNC_POLL_INTERVAL_MS : 60000;
     },
-    refetchIntervalInBackground: true,
+    refetchOnWindowFocus: "always",
+    refetchIntervalInBackground: false,
   });
 }
 

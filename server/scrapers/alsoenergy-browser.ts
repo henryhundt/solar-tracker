@@ -70,6 +70,7 @@ export async function scrapeAlsoEnergyBrowser(
   password: string,
   historyWindow?: HistoryWindow,
   saveInverters?: (rows: InverterReading[]) => Promise<void>,
+  unavailable?: () => void,
 ): Promise<AlsoEnergyReading[]> {
   console.log(`[AlsoEnergy Browser] Starting browser scrape for ${site.name}`);
 
@@ -92,8 +93,8 @@ export async function scrapeAlsoEnergyBrowser(
 
     const siteKey = getAlsoEnergyBrowserSiteKey(site);
     if (saveInverters && siteKey) {
-      await readPowerTrackInverters(page, siteKey, site.timezone, saveInverters)
-        .catch(() => console.warn(`[AlsoEnergy] Device telemetry unavailable for site ${site.id}`));
+      await readPowerTrackInverters(page, siteKey, site.timezone, saveInverters, unavailable)
+        .catch(() => { unavailable?.(); console.warn(`[AlsoEnergy] Device telemetry unavailable for site ${site.id}`); });
     }
 
     console.log(`[AlsoEnergy Browser] Retrieved ${readings.length} readings for ${site.name}`);
@@ -372,7 +373,7 @@ export function powerTrackInverterReadings(chart: PowerTrackChartResponse, devic
 }
 
 async function readPowerTrackInverters(page: Page, siteKey: string, timezone: string,
-  save: (rows: InverterReading[]) => Promise<void>) {
+  save: (rows: InverterReading[]) => Promise<void>, unavailable?: () => void) {
   if (new URL(page.url()).origin !== POWERTRACK_URL) throw new Error("PowerTrack session unavailable");
   const hardware = await fetchPowerTrackJson<PowerTrackHardwareSummaryResponse>(page, "/api/view/sitehardware", {
     method: "POST", body: { key: siteKey, includeRegistersFromHardware: [] },
@@ -394,6 +395,7 @@ async function readPowerTrackInverters(page: Page, siteKey: string, timezone: st
         });
         await save(powerTrackInverterReadings(chart, device.key, device.name || device.key, start, end, now));
       } catch {
+        unavailable?.();
         console.warn(`[AlsoEnergy] Power chart unavailable for ${device.key} on ${day}`);
       }
     }

@@ -10,7 +10,7 @@ import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { useDashboardSummary } from "@/hooks/use-dashboard-summary";
 import { useSites, useSyncAllSites } from "@/hooks/use-sites";
-import { getSyncHealth, siteNeedsReview } from "@/lib/site-health";
+import { productionAlert, siteNeedsReview } from "@/lib/site-health";
 import { cn } from "@/lib/utils";
 
 const ProductionTrendChart = lazy(() =>
@@ -78,7 +78,7 @@ function formatScraperLabel(scraperType: string) {
 export default function Dashboard() {
   const { data: sites, isLoading: isLoadingSites } = useSites();
   const isAnySiteSyncing = sites?.some((site) => site.status === "scraping") ?? false;
-  const historyFrom = startOfDay(subDays(new Date(), HISTORY_WINDOW_DAYS - 1)).toISOString();
+  const historyFrom = startOfDay(subDays(new Date(), HISTORY_WINDOW_DAYS + 1)).toISOString();
   const {
     data: dashboardSummary,
     isLoading: isLoadingSummary,
@@ -120,8 +120,7 @@ export default function Dashboard() {
 
   const now = new Date();
   const todayStart = startOfDay(now);
-  const currentWindowStart = startOfDay(subDays(now, CURRENT_WINDOW_DAYS - 1));
-  const previousWindowStart = startOfDay(subDays(currentWindowStart, CURRENT_WINDOW_DAYS));
+
 
   const chartBuckets = new Map<string, ChartDataPoint>();
   const latestCompletedProductionBySite = new Map<number, SiteDailyProduction>();
@@ -132,7 +131,8 @@ export default function Dashboard() {
   for (const point of dailyEnergy) {
     const readingDate = parseSummaryDate(point.date);
 
-    if (readingDate < todayStart) {
+    const siteDay = sites?.find(site => site.id === point.siteId)?.health?.localToday;
+    if (point.energyWh > 0 && (siteDay ? point.date < siteDay : readingDate < todayStart)) {
       const previousPoint = latestCompletedProductionBySite.get(point.siteId);
       if (!previousPoint || readingDate > previousPoint.date) {
         latestCompletedProductionBySite.set(point.siteId, {
@@ -147,6 +147,11 @@ export default function Dashboard() {
   for (const point of filteredDailyEnergy) {
     const readingDate = parseSummaryDate(point.date);
 
+    const day = sites?.find(site => site.id === point.siteId)?.health?.localToday;
+    const today = day ? parseSummaryDate(day) : todayStart;
+    const currentWindowStart = startOfDay(subDays(today, CURRENT_WINDOW_DAYS - 1));
+    const previousWindowStart = startOfDay(subDays(currentWindowStart, CURRENT_WINDOW_DAYS));
+    if (readingDate > today) continue;
     if (readingDate >= currentWindowStart) {
       currentTotalWh += point.energyWh;
       reportingSiteIds.add(point.siteId);
@@ -182,9 +187,6 @@ export default function Dashboard() {
   const averageDailyWh = chartData.length > 0 ? currentTotalWh / chartData.length : 0;
   const activeSitesCount = sites?.length ?? 0;
   const syncedTodayCount = sites?.filter((site) => site.lastSyncedAt && isToday(new Date(site.lastSyncedAt))).length ?? 0;
-  const sitesNeedingAttention = sites?.filter((site) => site.status === "error").length ?? 0;
-  const staleSitesCount = sites?.filter((site) => getSyncHealth(site.lastSyncedAt, now) === "stale").length ?? 0;
-  const unsyncedSitesCount = sites?.filter((site) => getSyncHealth(site.lastSyncedAt, now) === "never").length ?? 0;
   const sitesRequiringReview = sites?.filter((site) => siteNeedsReview(site, now)).length ?? 0;
   const latestSiteSync = sites?.reduce<Date | null>((latest, site) => {
     if (!site.lastSyncedAt) {
@@ -288,6 +290,9 @@ export default function Dashboard() {
                   {selectedSite ? selectedSite.name : "Overview"}
                 </h2>
                 {selectedSite && inverterButton(selectedSite)}
+                {selectedSite && productionAlert(selectedSite.health) && (
+                  <StatusBadge status={selectedSite.status} health={selectedSite.health} lastSyncedAt={selectedSite.lastSyncedAt} />
+                )}
                 </div>
                 <p className="max-w-2xl text-sm leading-6 text-muted-foreground md:text-base">
                   {selectedSite
@@ -304,12 +309,8 @@ export default function Dashboard() {
                   Latest sync {latestSiteSyncLabel}
                 </span>
                 <span className="rounded-full border border-border bg-background/80 px-3 py-2 text-sm text-muted-foreground">
-                  {sitesNeedingAttention > 0
-                    ? `${sitesNeedingAttention} site${sitesNeedingAttention === 1 ? "" : "s"} need attention`
-                    : staleSitesCount > 0
-                    ? `${staleSitesCount} stale sync${staleSitesCount === 1 ? "" : "s"}`
-                    : unsyncedSitesCount > 0
-                    ? `${unsyncedSitesCount} site${unsyncedSitesCount === 1 ? "" : "s"} not synced yet`
+                  {sitesRequiringReview > 0
+                    ? `${sitesRequiringReview} ${sitesRequiringReview === 1 ? "site needs" : "sites need"} attention`
                     : syncedTodayCount > 0
                     ? `${syncedTodayCount} site${syncedTodayCount === 1 ? "" : "s"} synced today`
                     : "All sites recently synced"}
@@ -474,7 +475,7 @@ export default function Dashboard() {
                 <h3 className="text-lg font-bold text-foreground">Site Health</h3>
                 <p className="mt-1 text-sm text-muted-foreground">
                   {sitesRequiringReview > 0
-                    ? `${sitesRequiringReview} site${sitesRequiringReview === 1 ? "" : "s"} currently need review.`
+                    ? `${sitesRequiringReview} ${sitesRequiringReview === 1 ? "site needs" : "sites need"} review.`
                     : "Tap a site to focus the dashboard on it without leaving this page."}
                 </p>
               </div>
@@ -553,16 +554,16 @@ export default function Dashboard() {
                             <p className="mt-1 text-sm font-semibold text-foreground">
                               {latestCompletedProduction
                                 ? formatEnergy(latestCompletedProduction.energyWh, 2)
-                                : "No completed day yet"}
+                                : site.health?.lastProductionDay ?? "No completed day yet"}
                             </p>
                             <p className="mt-1 text-xs text-muted-foreground">
-                              {latestCompletedProduction?.label ?? "Run a sync to populate this total."}
+                              {latestCompletedProduction?.label ?? (site.health?.lastProductionDay ? "Last positive reading" : "No positive readings in view.")}
                             </p>
                           </div>
                         </div>
 
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <StatusBadge
+                          <StatusBadge health={site.health}
                             status={site.status as "idle" | "scraping" | "error"}
                             lastError={site.lastError}
                             lastSyncedAt={site.lastSyncedAt}

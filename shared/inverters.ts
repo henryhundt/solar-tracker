@@ -21,6 +21,7 @@ export const inverterFaultSnapshotSchema = z.object({
   name: inverterReadingSchema.shape.name,
   checkedAt: z.string().datetime({ offset: true }),
   complete: z.boolean(),
+  resolvedCodes: z.array(inverterFaultSchema.shape.code).max(500).optional(),
   faults: z.array(inverterFaultSchema).max(500),
 });
 
@@ -30,5 +31,11 @@ export type InverterOverview = Pick<InverterReading, "deviceId" | "name"> & {
   powerW: number | null;
   faultCheckedAt: string | null;
   faultsComplete: boolean | null;
-  faults: InverterFaultSnapshot["faults"] | null;
+  faults: StoredFault[] | null;
+};
+
+
+export type StoredFault = InverterFaultSnapshot["faults"][number] & {
+  unconfirmedSince?: string;
+  lastConfirmedAt?: string;
 };

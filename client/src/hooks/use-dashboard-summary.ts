@@ -34,6 +34,7 @@ export function useDashboardSummary(
       return res.json();
     },
     refetchInterval: options.refetchWhileSyncing ? SYNC_POLL_INTERVAL_MS : false,
-    refetchIntervalInBackground: true,
+    refetchOnWindowFocus: "always",
+    refetchIntervalInBackground: false,
   });
 }

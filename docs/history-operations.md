@@ -19,14 +19,8 @@ GROUP BY 1,2 HAVING bool_or(r.power_w IS NULL) AND bool_or(r.power_w IS NOT NULL
 
 If the release fails, pause scheduled runs and redeploy the prior web revision. Leave the additive table and migration ledger intact. The previous sync worker replaces whole ranges, so keep it paused until a safe worker is available. Redeploying code cannot undo data writes.
 
-## 5. Inverter reliability
+## Inverter checks and regression suite
 
-- Start with server/inverters.ts and the SMA and SolarEdge fault collectors. Keep the last known active code with its original observed time when a partial report omits it. Mark it unconfirmed. Clear only on a newer complete snapshot or explicit resolution. Test an old report arriving after a newer one.
-- Track telemetry success and failure independently of production sync. Show stale power, partial coverage and last successful check in InverterPanel. Refresh open panels after external submissions. Verify a failed device fetch leaves site energy intact.
-- Agree on inverter retention before deleting any data. Measure per-site row counts and age distribution, test batched pruning on a copy, and preserve latest device state and fault history. Verify query plans for the 24-hour view.
+See [inverter operations](inverter-readings.md) for the freshness policy and retention settings. Migration 0006 adds collection status, a fault history initialized from existing checks, and a positive production index. A successful sync reflects completion of a provider request. Check Last reading and Last positive day when investigating stale sites. For SolarEdge, compare the daily dashboard cross-check, latest positive timestamp and inverter check in the service logs before drawing conclusions about an outage.
 
-## 6. Regression coverage
-
-CI runs unit tests, mocked browser tests and tests/integration/history.test.ts on migrated PostgreSQL 16. For a local database run the build, set DATABASE_URL to a disposable database, run npm run migrate twice, then run node --import tsx --test tests/integration/*.test.ts. Use synthetic credentials and fixtures.
-
-Extend coverage with concurrent sync claims, site edits during collection, partial hardware responses, repeated external submissions and out-of-order fault clears. Compare daily summary, CSV and database totals for the same 23-hour and 25-hour site days with the browser and server in different zones. Include an interrupted multi-chunk scan and a retry after provider rate limiting. Confirm no checkpoint advances on failure and reruns are idempotent.
+CI runs unit tests, browser fixtures, a production build, migrations twice and integration tests against PostgreSQL 16. For local integration tests use an isolated, disposable database with DATABASE_URL set and no admin credentials. Install the locked dependencies and Playwright Chromium, run npm run build, run npm run migrate twice, then run node --import tsx --test tests/integration/*.test.ts. These tests start a local web server, create sites and exercise the real storage and route handlers. Never use production for the integration suite.

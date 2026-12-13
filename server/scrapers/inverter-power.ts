@@ -28,7 +28,7 @@ export function eGaugeDeviceReadings(registers: EGaugeRegisterInspection[], sele
   });
 }
 
-export async function readSolarEdgeInverters(site: Site, apiKey: string, save: (rows: InverterReading[]) => Promise<void>) {
+export async function readSolarEdgeInverters(site: Site, apiKey: string, save: (rows: InverterReading[]) => Promise<void>, unavailable?: () => void) {
   const siteId = encodeURIComponent(site.siteIdentifier ?? "");
   const query = new URLSearchParams({ api_key: apiKey });
   const base = "https://monitoringapi.solaredge.com";
@@ -43,14 +43,18 @@ export async function readSolarEdgeInverters(site: Site, apiKey: string, save: (
     const serial = device.serialNumber || device.SN;
     if (!serial) continue;
     const telemetry = await fetchWithTimeout(`${base}/equipment/${siteId}/${encodeURIComponent(serial)}/data?${query}`);
-    if (telemetry.status === 429) break;
-    if (!telemetry.ok) continue;
+    if (!telemetry.ok) {
+      unavailable?.();
+      if (telemetry.status === 429) break;
+      continue;
+    }
     const body = await telemetry.json() as { data: { telemetries: Array<{ date: string; totalActivePower?: number }> } };
     const rows = body.data.telemetries.flatMap(point => {
       const timestamp = parseLocalTimeInTimeZone(point.date.replace(" ", "T"), site.timezone);
       if (!timestamp || typeof point.totalActivePower !== "number" || !Number.isFinite(point.totalActivePower)) return [];
       return [{ deviceId: `solaredge/${serial}`, name: device.name || serial, timestamp: timestamp.toISOString(), powerW: point.totalActivePower }];
     });
+    if (!rows.length) unavailable?.();
     await save(rows);
   }
 }

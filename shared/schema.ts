@@ -128,6 +128,7 @@ export type Site = typeof sites.$inferSelect;
 export type InsertSite = z.infer<typeof insertSiteSchema>;
 
 export type PublicSite = Omit<Site, "username" | "password" | "apiKey"> & {
+  health?: SiteHealth;
   hasDirectCredentials: boolean;
   hasDirectApiKey: boolean;
 };
@@ -167,3 +168,29 @@ function isValidTimeZone(value: string): boolean {
     return false;
   }
 }
+
+export interface SiteHealth {
+  localToday: string;
+  lastReadingDay: string | null;
+  lastProductionDay: string | null;
+  telemetryCheckedAt: Date | null;
+  telemetrySuccessAt: Date | null;
+  telemetryOutcome: "ok" | "partial" | "failed" | "empty" | null;
+  telemetryDevices: number | null;
+}
+
+export const telemetryChecks = pgTable("telemetry_checks", {
+  siteId: integer("site_id").primaryKey().references(() => sites.id, { onDelete: "cascade" }),
+  checkedAt: timestamp("checked_at", { withTimezone: true }).notNull(),
+  lastSuccessAt: timestamp("last_success_at", { withTimezone: true }),
+  outcome: text("outcome").notNull(),
+  devices: integer("devices").notNull(),
+});
+
+export const inverterFaultHistory = pgTable("inverter_fault_history", {
+  siteId: integer("site_id").notNull().references(() => sites.id, { onDelete: "cascade" }),
+  deviceId: text("device_id").notNull(),
+  checkedAt: timestamp("checked_at", { withTimezone: true }).notNull(),
+  complete: boolean("complete").notNull(),
+  faults: jsonb("faults").notNull(),
+}, table => [primaryKey({ columns: [table.siteId, table.deviceId, table.checkedAt] })]);

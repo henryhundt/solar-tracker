@@ -51,7 +51,8 @@ export async function readSolarEdgeBrowserInverters(request: SolarEdgeRequest, s
   }
   if (saveFaults && seen.size) {
     const response = await request.get(`https://monitoring.solaredge.com/services/dashboard/alerts/sites/${encodeURIComponent(siteId)}`);
-    if (response.ok()) await saveFaults(solarEdgeFaultSnapshots(await response.json(), seen, new Date().toISOString()));
+    if (!response.ok()) throw new Error("SolarEdge alerts unavailable");
+    await saveFaults(solarEdgeFaultSnapshots(await response.json(), seen, new Date().toISOString()));
   }
 
 }

@@ -1,6 +1,6 @@
+import { inverterInventory, pruneInverterBatch } from "./inverter-retention";
 import { createHash } from "node:crypto";
-import type { InverterFaultSnapshot, InverterReading } from "@shared/inverters";
-import { saveInverterFaults, saveInverterReadings } from "./inverters";
+import { collectTelemetry } from "./telemetry";
 import { readEGaugeInverters, readSolarEdgeInverters } from "./scrapers/inverter-power";
 import { resolveEGaugeAccess } from "./scrapers/egauge-client";
 import { scrapeSmaBrowser } from "./scrapers/sma-browser";
@@ -48,6 +48,13 @@ export async function scrapeSite(site: Site): Promise<ScraperResult> {
 }
 
 export async function scrapeClaimedSite(currentSite: Site): Promise<ScraperResult> {
+  const telemetry = collectTelemetry(currentSite.id);
+  let recorded = false;
+  const recordCheck = async () => {
+    if (recorded) return;
+    recorded = true;
+    await telemetry.finish().catch(() => console.warn(`Could not record telemetry check for site ${currentSite.id}`));
+  };
   try {
     console.log(`Starting scrape for site: ${currentSite.name} (${currentSite.scraperType})`);
     const readingBounds = await storage.getReadingBounds(currentSite.id);
@@ -77,8 +84,7 @@ export async function scrapeClaimedSite(currentSite: Site): Promise<ScraperResul
       powerW: number | null;
     }> = [];
 
-    const saveFaults = (rows: InverterFaultSnapshot[]) => saveInverterFaults(currentSite.id, rows);
-    const saveInverters = (rows: InverterReading[]) => saveInverterReadings(currentSite.id, rows);
+    const { power: saveInverters, faults: saveFaults, unavailable } = telemetry;
     switch (currentSite.scraperType) {
       case "egauge":
         if (!url) {
@@ -101,12 +107,12 @@ export async function scrapeClaimedSite(currentSite: Site): Promise<ScraperResul
         if (!username || !password) {
           throw new Error("SolarEdge Browser automation requires username and password");
         }
-        readings = await scrapeSolarEdgeBrowser(currentSite, username, password, historyWindow, saveInverters, saveFaults);
+        readings = await scrapeSolarEdgeBrowser(currentSite, username, password, historyWindow, saveInverters, saveFaults, unavailable);
         break;
 
       case "sma_browser":
         if (!username || !password) throw new Error("SMA requires SMA ID username and password.");
-        readings = await scrapeSmaBrowser(currentSite, username, password, historyWindow, saveInverters, saveFaults);
+        readings = await scrapeSmaBrowser(currentSite, username, password, historyWindow, saveInverters, saveFaults, unavailable);
         break;
 
       case "alsoenergy":
@@ -115,9 +121,9 @@ export async function scrapeClaimedSite(currentSite: Site): Promise<ScraperResul
         }
         try {
           if (getAlsoEnergyApiSiteId(currentSite)) {
-            readings = await scrapeAlsoEnergy(currentSite, url ?? "", username, password, apiKey, historyWindow, saveInverters);
+            readings = await scrapeAlsoEnergy(currentSite, url ?? "", username, password, apiKey, historyWindow, saveInverters, unavailable);
           } else {
-            readings = await scrapeAlsoEnergyBrowser(currentSite, username, password, historyWindow, saveInverters);
+            readings = await scrapeAlsoEnergyBrowser(currentSite, username, password, historyWindow, saveInverters, unavailable);
           }
         } catch (error: any) {
           if (!getAlsoEnergyBrowserSiteKey(currentSite)) {
@@ -125,7 +131,7 @@ export async function scrapeClaimedSite(currentSite: Site): Promise<ScraperResul
           }
 
           console.log(`[AlsoEnergy] API path unavailable for ${currentSite.name}, falling back to browser scraper: ${error.message}`);
-          readings = await scrapeAlsoEnergyBrowser(currentSite, username, password, historyWindow, saveInverters);
+          readings = await scrapeAlsoEnergyBrowser(currentSite, username, password, historyWindow, saveInverters, unavailable);
         }
         break;
 
@@ -144,24 +150,32 @@ export async function scrapeClaimedSite(currentSite: Site): Promise<ScraperResul
 
     try {
       if (currentSite.scraperType === "solaredge_api" && apiKey) {
-        await readSolarEdgeInverters(currentSite, apiKey, rows => saveInverterReadings(currentSite.id, rows));
+        await readSolarEdgeInverters(currentSite, apiKey, saveInverters, unavailable);
       } else if (currentSite.scraperType === "egauge") {
         const rows = await readEGaugeInverters(currentSite, resolveEGaugeAccess({ url, username, password }));
-        await saveInverterReadings(currentSite.id, rows);
+        await saveInverters(rows);
       } else if (currentSite.scraperType === "mock") {
         const latest = readings.at(-1);
         if (latest && latest.powerW !== null) {
           const watts = latest.powerW;
-          await saveInverterReadings(currentSite.id, [0.55, 0.45].map((share, index) => ({
+          await saveInverters([0.55, 0.45].map((share, index) => ({
             deviceId: `mock/${index + 1}`, name: `Demo inverter ${index + 1}`,
             timestamp: latest.timestamp.toISOString(), powerW: Math.round(watts * share),
           })));
         }
       }
     } catch {
+      unavailable();
       console.warn(`Inverter telemetry unavailable for site ${currentSite.id}`);
     }
 
+    await recordCheck();
+    try {
+      console.log(`Inverter inventory for site ${currentSite.id}`, await inverterInventory(currentSite.id));
+      await pruneInverterBatch(currentSite.id);
+    } catch {
+      console.warn(`Inverter maintenance unavailable for site ${currentSite.id}`);
+    }
     const cutoff = getHourlyHistoryCutoff();
     const prunedReadings = await storage.pruneReadingsBefore(currentSite.id, cutoff);
     if (prunedReadings > 0) {
@@ -178,6 +192,7 @@ export async function scrapeClaimedSite(currentSite: Site): Promise<ScraperResul
     return { success: true, readingsCount: stored };
 
   } catch (error: unknown) {
+    if (telemetry.attempted()) await recordCheck();
     const message = error instanceof Error ? error.message : "Unknown error";
     console.error(`Scrape failed for site ${currentSite.id}:`, error);
     await storage.updateSite(currentSite.id, { 

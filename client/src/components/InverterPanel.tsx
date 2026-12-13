@@ -20,15 +20,20 @@ export function InverterReadings({ site }: { site: PublicSite }) {
   const query = useQuery<InverterOverview[]>({
     queryKey: [url, site.lastSyncedAt],
     queryFn: async () => (await apiRequest("GET", url)).json(),
-    staleTime: 60000,
+    staleTime: 0,
+    refetchInterval: 30000,
+    refetchOnWindowFocus: true,
   });
   const [deviceId, setDeviceId] = useState("");
   const history = useQuery<InverterReading[]>({
     queryKey: [url, deviceId, site.lastSyncedAt],
     queryFn: async () => (await apiRequest("GET", `${url}?deviceId=${encodeURIComponent(deviceId)}`)).json(),
     enabled: !!deviceId,
-    staleTime: 60000,
+    staleTime: 0,
+    refetchInterval: 30000,
+    refetchOnWindowFocus: true,
   });
+  const health = site.health;
   const formatter = new Intl.DateTimeFormat(undefined, {
     timeZone: site.timezone, month: "short", day: "numeric", year: "numeric",
     hour: "numeric", minute: "2-digit", timeZoneName: "short",
@@ -36,6 +41,18 @@ export function InverterReadings({ site }: { site: PublicSite }) {
 
   return (
         <div className="mt-3 space-y-3 text-sm">
+          {health?.telemetryOutcome && (
+            <div className="rounded-xl border bg-muted/40 p-3 text-xs leading-5">
+              <p className="font-semibold">{{
+                ok: "Inverter power received",
+                partial: "Partial inverter data",
+                failed: "Inverter check failed",
+                empty: "No inverter power returned",
+              }[health.telemetryOutcome]}</p>
+              <p>{health.telemetryDevices} {health.telemetryDevices === 1 ? "device" : "devices"} reported power{health.telemetryCheckedAt && ` · Checked ${formatter.format(new Date(health.telemetryCheckedAt))}`}</p>
+              <p>Last successful collection {health.telemetrySuccessAt ? formatter.format(new Date(health.telemetrySuccessAt)) : "not recorded"}</p>
+            </div>
+          )}
           {query.isLoading && <p role="status">Loading inverter readings…</p>}
           {query.isError && <button onClick={() => query.refetch()}>Couldn’t load inverter readings. Retry</button>}
           {query.data?.length === 0 && <p className="text-muted-foreground">
@@ -48,16 +65,19 @@ export function InverterReadings({ site }: { site: PublicSite }) {
                 <small className="text-muted-foreground">{row.deviceId}</small>
               </header>
               <dl className="grid gap-3 sm:grid-cols-2">
-                <div><dt className="text-muted-foreground">Output</dt><dd>{row.powerW === null ? "Unavailable" : `${(row.powerW / 1000).toLocaleString(undefined, { maximumFractionDigits: 3 })} kW`}</dd></div>
+                {row.timestamp && Date.now() - Date.parse(row.timestamp) > 36 * 3600000 &&
+                  <div className="sm:col-span-2 font-semibold text-amber-800 dark:text-amber-300">Stale power reading · over 36 hours old</div>}
+                <div><dt className="text-muted-foreground">Last output</dt><dd>{row.powerW === null ? "Unavailable" : `${(row.powerW / 1000).toLocaleString(undefined, { maximumFractionDigits: 3 })} kW`}</dd></div>
                 <div><dt className="text-muted-foreground">Last reading</dt><dd>{row.timestamp ? formatter.format(new Date(row.timestamp)) : "Unavailable"}</dd></div>
                 <div className="sm:col-span-2"><dt className="text-muted-foreground">Active faults</dt><dd>
                 {row.faults?.length ? <ul className="space-y-2">{row.faults.map((fault, i) =>
                   <li key={i}>
                     <strong className="text-destructive">{fault.code}</strong>
+                    {fault.lastConfirmedAt && <small className="block font-medium text-amber-800 dark:text-amber-300">Unconfirmed · Last confirmed {formatter.format(new Date(fault.lastConfirmedAt))}</small>}
                     {fault.openedAt && <small className="block">Opened {formatter.format(new Date(fault.openedAt))}</small>}
                     {fault.description && <span className="block">{fault.description}</span>}
                     <small className="block">{fault.lastReportedAt ? `Last reported ${formatter.format(new Date(fault.lastReportedAt))}` : "Report time unavailable"}</small>
-                  </li>)}</ul> : <span>{row.faultsComplete ? "No active faults" : row.faultCheckedAt ? "No confirmed faults in the partial report" : "Status unavailable"}</span>}
+                  </li>)}</ul> : <span>{row.faultsComplete ? "No active faults at last check" : row.faultCheckedAt ? "No confirmed faults in the partial report" : "Status unavailable"}</span>}
                 {row.faults?.length && !row.faultsComplete ? <small className="block">Partial fault report</small> : null}
                 {row.faultCheckedAt && <small className="block text-muted-foreground">Checked {formatter.format(new Date(row.faultCheckedAt))}</small>}
                 </dd></div>
@@ -68,7 +88,7 @@ export function InverterReadings({ site }: { site: PublicSite }) {
               </button>
               {deviceId === row.deviceId && (
             <div className="mt-4">
-              <h4 className="font-medium">{row.name} · Last 24 hours of readings</h4>
+              <h4 className="font-medium">{row.name} · 24 hours ending {row.timestamp ? formatter.format(new Date(row.timestamp)) : "at last reading"}</h4>
               {history.isLoading && <p role="status">Loading power history…</p>}
               {history.isError && <button onClick={() => history.refetch()}>Couldn’t load history. Retry</button>}
               {history.data?.length === 0 && <p>No readings in the last 24 hours.</p>}

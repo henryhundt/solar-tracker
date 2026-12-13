@@ -115,6 +115,12 @@ export class DatabaseStorage implements IStorage {
     return decryptSiteCredentials(updated);
   }
 
+  async editIdleSite(id: number, updates: Partial<Site>) {
+    const [updated] = await db.update(sites).set(encryptSiteCredentials(updates))
+      .where(and(eq(sites.id, id), ne(sites.status, "scraping"))).returning();
+    return updated ? decryptSiteCredentials(updated) : undefined;
+  }
+
   async claimSiteForScrape(id: number, staleBefore = new Date(Date.now() - 2 * 60 * 60 * 1000)): Promise<Site | undefined> {
     const [claimed] = await db.update(sites)
       .set({
