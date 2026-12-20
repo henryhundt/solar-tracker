@@ -85,12 +85,24 @@ test("concurrent claims, edits, external replays, ordered faults, site-local tot
   await page.goto(base);
   const card = page.getByTestId("site-card-"+site.id);
   await card.getByText("Stale production",{exact:true}).waitFor({timeout:8000});
-  await card.getByRole("button",{name:/View inverters/}).click();
+  await page.getByRole("link",{name:/All sites/}).click();
+  await card.click();
+  assert.equal(await page.getByRole("link",{name:/Export CSV for this site/}).getAttribute("href"),
+    "/api/readings/export?siteId="+site.id);
+  await page.getByRole("heading",{name:"Inverters",exact:true}).waitFor({timeout:5000});
   await page.getByText(/Stale power reading/).waitFor({timeout:5000});
   await send(path+"/inverters",[{...power,timestamp:new Date().toISOString(),powerW:4500}]);
   await page.clock.fastForward(31000);
   await page.getByText("4.5 kW",{exact:true}).waitFor({timeout:5000});
   assert.equal(await page.getByText(/Stale power reading/).count(),0);
+  await page.setViewportSize({width:390,height:844});
+  await page.getByRole("link",{name:"Back to portfolio"}).click();
+  assert.equal(await page.getByRole("link",{name:/All sites/}).getAttribute("aria-current"),"page");
+  await page.getByRole("button",{name:"Search sites"}).click();
+  await page.getByRole("combobox",{name:"Find a site"}).fill("Production fixture");
+  await page.getByRole("option",{name:/Production fixture/}).click();
+  await page.getByRole("heading",{name:"Production fixture", exact:true}).waitFor({timeout:5000});
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 });
 
 test("interrupted scan does not checkpoint, retry succeeds despite device failure", async t => {

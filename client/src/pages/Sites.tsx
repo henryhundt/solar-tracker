@@ -1,3 +1,4 @@
+import { formatScraperLabel, isUsableUrl } from "@/lib/site-display";
 import { InverterPanel } from "@/components/InverterPanel";
 import { lazy, Suspense, useEffect, useRef } from "react";
 import { format, formatDistanceToNow } from "date-fns";
@@ -53,31 +54,6 @@ function getSiteHostname(url: string) {
   } catch {
     return url;
   }
-}
-
-function isUsableUrl(url: string) {
-  try {
-    const parsed = new URL(url);
-    return Boolean(parsed.protocol && parsed.host);
-  } catch {
-    return false;
-  }
-}
-
-function formatScraperLabel(scraperType: string) {
-  const labels: Record<string, string> = {
-    alsoenergy: "AlsoEnergy",
-    sma_browser: "SMA Sunny Portal",
-    egauge: "eGauge",
-    mock: "Mock",
-    solaredge_api: "SolarEdge API",
-    solaredge_browser: "SolarEdge Browser",
-  };
-
-  return labels[scraperType] ?? scraperType
-    .replace(/_/g, " ")
-    .replace(/\bapi\b/gi, "API")
-    .replace(/\b\w/g, (char) => char.toUpperCase());
 }
 
 function getSystemSizeLabel(site: PublicSite) {
