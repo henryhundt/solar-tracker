@@ -91,6 +91,7 @@ export const api = {
       input: insertSiteSchema,
       responses: {
         201: z.custom<PublicSite>(),
+        409: errorSchemas.internal,
         400: errorSchemas.validation,
       },
     },

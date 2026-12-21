@@ -4,9 +4,9 @@ import { inverterFaultSnapshotSchema, inverterReadingSchema } from "@shared/inve
 import { validateSmaSite } from "@shared/sma";
 import type { Express, Request } from "express";
 import type { Server } from "http";
-import { buildAlsoEnergyProviderConfig, getPreferredAlsoEnergySiteIdentifier } from "@shared/alsoenergy";
+import { firstSync, prepareImport, savedAccounts, savedSite, SetupError } from "./site-setup";
 import type { PublicSite, Site, UpdateSiteRequest } from "@shared/schema";
-import { storage } from "./storage";
+import { DuplicateSiteError, storage } from "./storage";
 import { api } from "@shared/routes";
 import { z } from "zod";
 import { rateLimit } from "express-rate-limit";
@@ -32,7 +32,7 @@ export async function registerRoutes(
   httpServer: Server,
   app: Express
 ): Promise<Server> {
-  const SOLAREDGE_PORTAL_URL = "https://monitoring.solaredge.com";
+
   const DEFAULT_READINGS_LOOKBACK_MONTHS = 24;
   const DEFAULT_READINGS_LIST_LIMIT = 5000;
   const MAX_READINGS_LIST_LIMIT = 10000;
@@ -148,6 +148,7 @@ export async function registerRoutes(
       const site = await storage.createSite(input);
       res.status(201).json(serializeSite(site));
     } catch (err) {
+      if (err instanceof DuplicateSiteError) return res.status(409).json({ message:err.message });
       if (err instanceof z.ZodError) {
         return res.status(400).json({
           message: err.issues[0].message,
@@ -374,6 +375,7 @@ export async function registerRoutes(
   });
 
   const discoverSchema = z.object({
+    savedSiteId: z.number().int().positive().optional(),
     siteId: z.coerce.number().int().positive().optional(),
     username: z.string().optional().default(""),
     password: z.string().optional().default(""),
@@ -383,12 +385,13 @@ export async function registerRoutes(
 
   app.post("/api/alsoenergy/discover", async (req, res) => {
     try {
-      const { siteId, username, password, credentialKey, url } = discoverSchema.parse(req.body);
-      const existingSite = await loadSiteForCredentialFallback(siteId);
-
-      const finalUsername = resolveScopedSecret(credentialKey, "USERNAME", username || existingSite?.username || "");
-      const finalPassword = resolveScopedSecret(credentialKey, "PASSWORD", password || existingSite?.password || "");
-      const finalUrl = resolveScopedSecret(credentialKey, "URL", url || existingSite?.url || "");
+      const input = discoverSchema.parse(req.body);
+      const saved = input.savedSiteId ? await savedSite(input.savedSiteId, "alsoenergy") : undefined;
+      const existingSite = saved ? undefined : await loadSiteForCredentialFallback(input.siteId);
+      const { username, password, credentialKey, url } = saved ?? input;
+      const finalUsername = resolveScopedSecret(credentialKey || "", "USERNAME", username || existingSite?.username || "");
+      const finalPassword = resolveScopedSecret(credentialKey || "", "PASSWORD", password || existingSite?.password || "");
+      const finalUrl = resolveScopedSecret(credentialKey || "", "URL", url || existingSite?.url || "");
 
       if (!finalUsername || !finalPassword) {
         return res.status(400).json({ message: "Username and password are required" });
@@ -415,66 +418,12 @@ export async function registerRoutes(
       if (error instanceof z.ZodError) {
         return res.status(400).json({ message: error.issues[0].message });
       }
-      console.error("[AlsoEnergy] Discovery error:", error);
-      res.status(500).json({ message: error.message || "Failed to discover sites" });
-    }
-  });
-
-  const bulkAddSchema = z.object({
-    username: z.string().optional().default(""),
-    password: z.string().optional().default(""),
-    credentialKey: z.string().optional().default(""),
-    url: z.string().optional().default(""),
-    sites: z.array(z.object({
-      siteId: z.union([z.string(), z.number()]).transform(v => String(v)),
-      siteName: z.string(),
-      apiSiteId: z.union([z.string(), z.number()]).transform(v => String(v)).nullable().optional(),
-    })),
-  });
-
-  app.post("/api/alsoenergy/bulk-add", async (req, res) => {
-    try {
-      const { username, password, credentialKey, url, sites } = bulkAddSchema.parse(req.body);
-
-      if (sites.length === 0) {
-        return res.status(400).json({ message: "No sites selected" });
-      }
-
-      const created = [];
-      for (const site of sites) {
-        const providerConfig = buildAlsoEnergyProviderConfig({
-          browserSiteKey: String(site.siteId),
-          apiSiteId: site.apiSiteId,
-        });
-        const siteData: any = {
-          name: site.siteName,
-          url: url || "",
-          scraperType: "alsoenergy",
-          siteIdentifier: getPreferredAlsoEnergySiteIdentifier({
-            siteIdentifier: String(site.siteId),
-            providerConfig,
-          }),
-          username: credentialKey ? "" : username,
-          password: credentialKey ? "" : password,
-          credentialKey: credentialKey || "",
-          apiKey: "",
-          providerConfig,
-        };
-        const newSite = await storage.createSite(siteData);
-        created.push(newSite);
-      }
-
-      res.status(201).json({ created: created.map(serializeSite), count: created.length });
-    } catch (error: any) {
-      if (error instanceof z.ZodError) {
-        return res.status(400).json({ message: error.issues[0].message });
-      }
-      console.error("[AlsoEnergy] Bulk add error:", error);
-      res.status(500).json({ message: error.message || "Failed to add sites" });
+      res.status(400).json({ message: "Could not find AlsoEnergy sites. Check your connection and try again." });
     }
   });
 
   const solarEdgeDiscoverSchema = z.object({
+    savedSiteId: z.number().int().positive().optional(),
     siteId: z.coerce.number().int().positive().optional(),
     scraperType: z.enum(["solaredge_api", "solaredge_browser"]),
     username: z.string().optional().default(""),
@@ -483,14 +432,37 @@ export async function registerRoutes(
     apiKey: z.string().optional().default(""),
   });
 
+  app.get("/api/setup/accounts", async (_req,res) => {
+    res.setHeader("Cache-Control","no-store");
+    res.json(savedAccounts(await storage.getSites()));
+  });
+
+  app.post(["/api/setup/import", "/api/alsoenergy/bulk-add", "/api/solaredge/bulk-add"], async (req,res) => {
+    try {
+      const body = { ...req.body };
+      if (req.path === "/api/alsoenergy/bulk-add") body.scraperType = "alsoenergy";
+      if (req.path === "/api/solaredge/bulk-add") solarEdgeDiscoverSchema.parse(body);
+      const created = await storage.createSites(await prepareImport(body));
+      trackBackgroundTask(firstSync(created), "First site sync");
+      res.status(201).json({ created: created.map(serializeSite), count: created.length });
+    } catch (error) {
+      if (error instanceof DuplicateSiteError) return res.status(409).json({message:error.message});
+      if (error instanceof SetupError) return res.status(400).json({message:error.message});
+      if (error instanceof z.ZodError) return res.status(400).json({message:error.issues[0].message});
+      throw error;
+    }
+  });
+
   app.post("/api/solaredge/discover", async (req, res) => {
     try {
-      const { siteId, scraperType, username, password, credentialKey, apiKey } = solarEdgeDiscoverSchema.parse(req.body);
-      const existingSite = await loadSiteForCredentialFallback(siteId);
-
-      const finalUsername = resolveScopedSecret(credentialKey, "USERNAME", username || existingSite?.username || "");
-      const finalPassword = resolveScopedSecret(credentialKey, "PASSWORD", password || existingSite?.password || "");
-      const finalApiKey = resolveScopedSecret(credentialKey, "API_KEY", apiKey || existingSite?.apiKey || "");
+      const input = solarEdgeDiscoverSchema.parse(req.body);
+      const saved = input.savedSiteId ? await savedSite(input.savedSiteId, input.scraperType) : undefined;
+      const existingSite = saved ? undefined : await loadSiteForCredentialFallback(input.siteId);
+      const { username, password, credentialKey, apiKey } = saved ?? input;
+      const { scraperType } = input;
+      const finalUsername = resolveScopedSecret(credentialKey || "", "USERNAME", username || existingSite?.username || "");
+      const finalPassword = resolveScopedSecret(credentialKey || "", "PASSWORD", password || existingSite?.password || "");
+      const finalApiKey = resolveScopedSecret(credentialKey || "", "API_KEY", apiKey || existingSite?.apiKey || "");
 
       if (scraperType === "solaredge_api" && !finalApiKey) {
         return res.status(400).json({ message: "API key is required" });
@@ -509,59 +481,7 @@ export async function registerRoutes(
       if (error instanceof z.ZodError) {
         return res.status(400).json({ message: error.issues[0].message });
       }
-      console.error("[SolarEdge] Discovery error:", error);
-      res.status(500).json({ message: error.message || "Failed to discover sites" });
-    }
-  });
-
-  const solarEdgeBulkAddSchema = solarEdgeDiscoverSchema.extend({
-    sites: z.array(z.object({
-      siteId: z.union([z.string(), z.number()]).transform((value) => String(value)),
-      siteName: z.string(),
-    })),
-  });
-
-  app.post("/api/solaredge/bulk-add", async (req, res) => {
-    try {
-      const { scraperType, username, password, credentialKey, apiKey, sites } = solarEdgeBulkAddSchema.parse(req.body);
-
-      if (sites.length === 0) {
-        return res.status(400).json({ message: "No sites selected" });
-      }
-
-      if (scraperType === "solaredge_api" && !credentialKey && !apiKey.trim()) {
-        return res.status(400).json({ message: "API key is required for SolarEdge API sites" });
-      }
-
-      if (scraperType === "solaredge_browser" && !credentialKey && (!username.trim() || !password.trim())) {
-        return res.status(400).json({ message: "Username and password are required for SolarEdge browser sites" });
-      }
-
-      const created = [];
-      for (const site of sites) {
-        const siteData: any = {
-          name: site.siteName,
-          url: SOLAREDGE_PORTAL_URL,
-          scraperType,
-          siteIdentifier: site.siteId,
-          username: scraperType === "solaredge_browser" && !credentialKey ? username : "",
-          password: scraperType === "solaredge_browser" && !credentialKey ? password : "",
-          credentialKey: credentialKey || "",
-          apiKey: scraperType === "solaredge_api" && !credentialKey ? apiKey : "",
-          providerConfig: null,
-        };
-
-        const newSite = await storage.createSite(siteData);
-        created.push(newSite);
-      }
-
-      res.status(201).json({ created: created.map(serializeSite), count: created.length });
-    } catch (error: any) {
-      if (error instanceof z.ZodError) {
-        return res.status(400).json({ message: error.issues[0].message });
-      }
-      console.error("[SolarEdge] Bulk add error:", error);
-      res.status(500).json({ message: error.message || "Failed to add sites" });
+      res.status(400).json({ message: "Could not find SolarEdge sites. Check your connection and try again." });
     }
   });
 
@@ -579,8 +499,8 @@ export async function registerRoutes(
       const existingSite = await loadSiteForCredentialFallback(siteId);
       const access = resolveEGaugeAccess({
         url: url || existingSite?.url || "",
-        username: resolveScopedSecret(credentialKey, "USERNAME", username || existingSite?.username || ""),
-        password: resolveScopedSecret(credentialKey, "PASSWORD", password || existingSite?.password || ""),
+        username: resolveScopedSecret(credentialKey || "", "USERNAME", username || existingSite?.username || ""),
+        password: resolveScopedSecret(credentialKey || "", "PASSWORD", password || existingSite?.password || ""),
         credentialKey,
       });
       const registers = await inspectEGaugeRegisters(access);
