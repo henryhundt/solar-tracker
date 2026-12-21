@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import { chromium } from "playwright";
 import { pool } from "../../server/db";
 import { storage } from "../../server/storage";
+import { waitForBackgroundTasks } from "../../server/sync-runtime";
 import { registerRoutes } from "../../server/routes";
 import { siteHealth } from "../../server/site-health";
 import { collectTelemetry } from "../../server/telemetry";
@@ -19,7 +20,7 @@ after(async () => {
   await pool.end();
 });
 async function fixture(name: string) {
-  const site = await storage.createSite({name,url:"",scraperType:"solaredge_api",siteIdentifier:"123",
+  const site = await storage.createSite({name,url:"",scraperType:"solaredge_api",siteIdentifier:String(123+ids.length),
     timezone:"America/Chicago"});
   ids.push(site.id);
   return site;
@@ -95,23 +96,31 @@ test("site directory edits, links to inverters and protects history through arch
   await row.waitFor();
   await fits();
   await button("Add site").click();
-  await page.getByRole("combobox",{name:"Monitoring Provider"}).click();
-  await page.getByRole("option",{name:/SMA Sunny Portal/}).click();
-  await tab("Site details").click();
+  const claims:number[] = [];
+  t.mock.method(storage,"claimSiteForScrape",async (id:number) => { claims.push(id); return undefined; });
+  await button(/SMA Sunny Portal/).click();
+  await button("Continue").click();
   await fits();
   await page.getByTestId("input-name").fill("Added SMA fixture");
-  await button("Add site").click();
-  await page.getByText(/Enter the numeric SMA system ID/).waitFor();
-  await page.getByTestId("input-site-identifier").fill("9001234");
   await page.getByTestId("input-username").fill("fixture");
   await page.getByTestId("input-password").fill("test-only");
-  const created = page.waitForResponse(r => r.url().endsWith("/api/sites") && r.request().method() === "POST");
-  await button("Add site").click();
+  await button("Review site").click();
+  await page.getByText(/Enter the numeric SMA system ID/).waitFor();
+  await page.getByTestId("input-site-identifier").fill("9001234");
+  await button("Review site").click();
+  await page.getByLabel("Site time zone").selectOption("America/Denver");
+  const created = page.waitForResponse(r => r.url().endsWith("/api/setup/import"));
+  await page.getByRole("dialog").getByRole("button",{name:"Add site",exact:true}).click();
   const response = await created;
   assert.equal(response.status(),201);
-  const added = await response.json();
+  const [added] = (await response.json()).created;
   ids.push(added.id);
   assert.equal(added.scraperType,"sma_browser");
+  assert.equal(added.timezone,"America/Denver");
+  await button("Done").click();
+  await waitForBackgroundTasks(5000);
+  assert.deepEqual(claims,[added.id]);
+  t.mock.restoreAll();
   await button("Edit Added SMA fixture").waitFor();
   await menu.click();
   await item("Archive site").click();
@@ -268,4 +277,75 @@ test("partial hardware, retention batches and offline device preservation", asyn
   assert.equal(await pruneInverterBatch(id,"18 months"),1);
   assert.equal((await inverterHistory(id,"a")).length,2);
   assert.equal((await latestInverterReadings(id)).length,2);
+});
+
+test("saved account discovery, explicit selections, duplicate protection and first sync", async t => {
+  const source = await storage.createSite({name:"School portal",url:"",siteIdentifier:"50001",
+    scraperType:"solaredge_api",apiKey:"synthetic-secret"});
+  const archived = await storage.createSite({name:"Old campus",url:"",siteIdentifier:"50002",
+    scraperType:"solaredge_browser"});
+  ids.push(source.id,archived.id);
+  await storage.archiveSite(archived.id);
+  const base = await startApp(t);
+  const request = globalThis.fetch;
+  const accounts = await (await request(base+"/api/setup/accounts")).text();
+  assert.ok(!accounts.includes("synthetic-secret"));
+  assert.ok(JSON.parse(accounts).some((row: {id:number})=>row.id===source.id));
+  const claims:number[] = [];
+  t.mock.method(storage,"claimSiteForScrape",async (id:number)=>{claims.push(id);return undefined;});
+  t.mock.method(globalThis,"fetch",async (url:string)=>{
+    const path = new URL(url);
+    assert.ok(path.pathname.endsWith("/sites/list"));
+    assert.equal(path.searchParams.get("api_key"),"synthetic-secret");
+    return Response.json({sites:{list:["School portal","Old campus","Gym","Library"].map((name,i)=>({id:50001+i,name}))}});
+  });
+  const browser = await chromium.launch({headless:true});
+  t.after(()=>browser.close());
+  const page = await browser.newPage({viewport:{width:390,height:780}});
+  page.setDefaultTimeout(9000);
+  await page.goto(base,{waitUntil:"domcontentloaded"});
+  await page.getByRole("navigation",{name:"Main"}).getByText("Manage sites").click();
+  await page.getByTestId("button-add-site").click();
+  const dialog = page.getByRole("dialog");
+  const click = (name:string)=>dialog.getByRole("button",{name,exact:true}).click();
+  await dialog.getByRole("button",{name:/SolarEdge.*saved account/}).click();
+  await click("Continue");
+  await dialog.getByRole("combobox").selectOption(String(source.id));
+  await click("Find sites");
+  await dialog.getByText("0 selected").waitFor();
+  await dialog.getByText(/Archived · Restore/).waitFor();
+  assert.equal(await dialog.getByRole("checkbox",{disabled:true}).count(),2);
+  await click("Select all available");
+  await dialog.getByText("Capacity and notes (optional)").first().click();
+  await dialog.getByLabel("DC capacity (kW)").first().fill("44.5");
+  await dialog.getByLabel("System notes").first().fill("East roof");
+  await dialog.getByRole("combobox").selectOption("America/New_York");
+  const imported = page.waitForResponse(r=>r.url().endsWith("/api/setup/import"));
+  await click("Add 2 sites");
+  const response = await imported;
+  assert.equal(response.status(),201);
+  const result = await response.json();
+  const added = result.created.map((site:{id:number})=>site.id);
+  ids.push(...added);
+  assert.equal(added.length,2);
+  assert.ok(!JSON.stringify(result).includes("synthetic-secret"));
+  await click("Done");
+  await waitForBackgroundTasks(5000);
+  assert.deepEqual(claims,added);
+  const gym = await storage.getSite(added[0]);
+  assert.equal(gym?.apiKey,"synthetic-secret");
+  assert.equal(gym?.timezone,"America/New_York");
+  assert.equal(gym?.dcCapacityKw,44.5);
+  assert.equal(gym?.notes,"East roof");
+  const post = (siteIds:string[],scraperType="solaredge_api")=>request(base+"/api/setup/import",{
+    method:"POST",headers:{"Content-Type":"application/json"},
+    body:JSON.stringify({savedSiteId:source.id,scraperType,sites:siteIds.map(siteId=>({siteId,siteName:"Test"}))}),
+  });
+  assert.equal((await post(["50005","50002"])).status,409);
+  assert.equal((await post(["50005"],"sma_browser")).status,400);
+  const race = await Promise.all([post(["50005"]),post(["50005"])]);
+  assert.deepEqual(race.map(r=>r.status).sort(),[201,409]);
+  ids.push((await race.find(r=>r.status===201)!.json()).created[0].id);
+  await waitForBackgroundTasks(5000);
+  assert.equal(claims.length,3);
 });

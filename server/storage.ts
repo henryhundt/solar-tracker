@@ -1,3 +1,4 @@
+import { siteKeys } from "@shared/site-setup";
 import { db, pool } from "./db";
 import {
   sites,
@@ -75,6 +76,8 @@ export interface IStorage {
   releaseSyncLease(name: string, ownerId: string): Promise<void>;
 }
 
+export class DuplicateSiteError extends Error {}
+
 export class DatabaseStorage implements IStorage {
   async getSites(filters: SiteFilters = {}): Promise<Site[]> {
     const conditions = [];
@@ -103,8 +106,25 @@ export class DatabaseStorage implements IStorage {
   }
 
   async createSite(insertSite: InsertSite): Promise<Site> {
-    const [site] = await db.insert(sites).values(encryptSiteCredentials(insertSite)).returning();
-    return decryptSiteCredentials(site);
+    return (await this.createSites([insertSite]))[0];
+  }
+
+  async createSites(batch: InsertSite[]): Promise<Site[]> {
+    return db.transaction(async tx => {
+      // Serialize imports across replicas, including requests from older clients.
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(847265, 1)`);
+      const existing = await tx.select({ scraperType:sites.scraperType, siteIdentifier:sites.siteIdentifier,
+        providerConfig:sites.providerConfig, url:sites.url }).from(sites);
+      const keys = new Set(existing.flatMap(siteKeys));
+      for (const site of batch) {
+        for (const key of siteKeys(site)) {
+          if (keys.has(key)) throw new DuplicateSiteError("Site already exists. Check active and archived sites.");
+          keys.add(key);
+        }
+      }
+      const rows = await tx.insert(sites).values(batch.map(site => encryptSiteCredentials(site))).returning();
+      return rows.map(decryptSiteCredentials);
+    });
   }
 
   async updateSite(id: number, updates: Partial<Site>): Promise<Site> {

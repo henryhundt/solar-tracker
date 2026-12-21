@@ -1,6 +1,6 @@
 import { useQuery, useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { api, buildUrl } from "@shared/routes";
-import { type InsertSite, type PublicSite, type UpdateSiteRequest } from "@shared/schema";
+import { type PublicSite, type UpdateSiteRequest } from "@shared/schema";
 import { useToast } from "@/hooks/use-toast";
 import { apiRequest, throwIfResNotOk } from "@/lib/queryClient";
 import { SYNC_POLL_INTERVAL_MS } from "@/lib/sync-refresh";
@@ -95,29 +95,6 @@ export function useSite(id: number) {
       return api.sites.get.responses[200].parse(await res.json());
     },
     enabled: !!id,
-  });
-}
-
-export function useCreateSite() {
-  const queryClient = useQueryClient();
-  const { toast } = useToast();
-
-  return useMutation({
-    mutationFn: async (data: InsertSite) => {
-      const res = await apiRequest("POST", api.sites.create.path, data);
-      return api.sites.create.responses[201].parse(await res.json());
-    },
-    onSuccess: () => {
-      invalidateSiteQueries(queryClient);
-      toast({ title: "Success", description: "Site added successfully" });
-    },
-    onError: (error) => {
-      toast({ 
-        title: "Error", 
-        description: error.message, 
-        variant: "destructive" 
-      });
-    },
   });
 }
 
