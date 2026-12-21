@@ -1,661 +1,208 @@
-import { formatScraperLabel, isUsableUrl } from "@/lib/site-display";
-import { InverterPanel } from "@/components/InverterPanel";
-import { lazy, Suspense, useEffect, useRef } from "react";
+import { lazy, Suspense, useState } from "react";
+import { Link } from "wouter";
 import { format, formatDistanceToNow } from "date-fns";
-import {
-  AlertCircle,
-  Archive,
-  Download,
-  ExternalLink,
-  Hash,
-  Key,
-  Pencil,
-  RefreshCw,
-  RotateCcw,
-  Sun,
-  Trash2,
-} from "lucide-react";
-import { parseEGaugeProviderConfig } from "@shared/egauge";
-import { type PublicSite } from "@shared/schema";
+import { Archive, ChartColumn, Download, Ellipsis, ExternalLink, Pencil, RefreshCw, RotateCcw, Search, Trash2, Zap } from "lucide-react";
+import type { PublicSite } from "@shared/schema";
 import { Layout } from "@/components/Layout";
-import { StatusBadge } from "@/components/StatusBadge";
-import { productionAlert, siteNeedsReview } from "@/lib/site-health";
-import { Badge } from "@/components/ui/badge";
+import { SiteStatus } from "@/components/dashboard/SiteStatus";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardFooter, CardHeader } from "@/components/ui/card";
 import {
-  AlertDialog,
-  AlertDialogAction,
-  AlertDialogCancel,
-  AlertDialogContent,
-  AlertDialogDescription,
-  AlertDialogFooter,
-  AlertDialogHeader,
-  AlertDialogTitle,
-  AlertDialogTrigger,
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
+  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import {
+  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import { useArchiveSite, useDeleteSite, useRestoreSite, useScrapeSite, useSites } from "@/hooks/use-sites";
+import { orderSites, sitePath } from "@/lib/portfolio";
+import { formatScraperLabel, isUsableUrl } from "@/lib/site-display";
+import { cn } from "@/lib/utils";
 
-const AddSiteDialog = lazy(() =>
-  import("@/components/AddSiteDialog").then((module) => ({
-    default: module.AddSiteDialog,
-  }))
-);
+const AddSiteDialog = lazy(() => import("@/components/AddSiteDialog").then(m => ({ default: m.AddSiteDialog })));
+const EditSiteDialog = lazy(() => import("@/components/EditSiteDialog").then(m => ({ default: m.EditSiteDialog })));
 
-const EditSiteDialog = lazy(() =>
-  import("@/components/EditSiteDialog").then((module) => ({
-    default: module.EditSiteDialog,
-  }))
-);
+const confirmations = {
+  archive: ["Archive site", "This stops scheduled syncs and removes the site from Portfolio. You can still export its readings or restore it later."],
+  restore: ["Restore site", "This returns the site to Portfolio and resumes scheduled syncs."],
+  delete: ["Delete permanently", "This permanently deletes the site, all production history and inverter readings. This cannot be undone."],
+};
+type Action = keyof typeof confirmations;
+const filters = ["Active", "Needs review", "Archived"] as const;
+type Filter = typeof filters[number];
+const columns = "grid items-center gap-x-2 gap-y-1 px-3 sm:px-5 grid-cols-[minmax(0,1fr)_auto] md:grid-cols-[minmax(0,2fr)_1.4fr_1fr_1.25fr_8.5rem]";
 
-function getSiteHostname(url: string) {
-  try {
-    return new URL(url).hostname;
-  } catch {
-    return url;
-  }
+function directory(sites: PublicSite[], term: string, now: Date) {
+  const query = term.trim().toLowerCase();
+  const matches = sites.filter(site => [site.name, formatScraperLabel(site.scraperType), site.siteIdentifier, site.id]
+    .join(" ").toLowerCase().includes(query));
+  const { all, review } = orderSites(matches.filter(site => !site.archivedAt), now);
+  const archived = matches.filter(site => site.archivedAt)
+    .sort((a, b) => +new Date(b.archivedAt!) - +new Date(a.archivedAt!));
+  return { Active: all, "Needs review": review, Archived: archived };
 }
 
-function getSystemSizeLabel(site: PublicSite) {
-  if (site.acCapacityKw == null && site.dcCapacityKw == null) {
-    return null;
-  }
-
-  return [
-    site.acCapacityKw != null ? `${site.acCapacityKw} kW AC` : null,
-    site.dcCapacityKw != null ? `${site.dcCapacityKw} kW DC` : null,
-  ]
-    .filter(Boolean)
-    .join(" / ");
-}
-
-function formatSyncRelative(timestamp?: Date | string | null) {
-  if (!timestamp) {
-    return "Never synced";
-  }
-
-  return formatDistanceToNow(new Date(timestamp), { addSuffix: true });
-}
-
-function formatSyncExact(timestamp?: Date | string | null) {
-  if (!timestamp) {
-    return "No sync recorded";
-  }
-
-  return format(new Date(timestamp), "MMM d, yyyy 'at' HH:mm");
-}
-
-function SummaryCard({
-  icon,
-  label,
-  value,
-  description,
-}: {
-  icon: React.ReactNode;
-  label: string;
-  value: string | number;
-  description: string;
+function SiteActions({ site, edit, confirm, disabled }: {
+  site: PublicSite;
+  edit: () => void;
+  confirm: (action: Action) => void;
+  disabled: boolean;
 }) {
+  const sync = useScrapeSite();
+  const busy = disabled || sync.isPending || site.status === "scraping";
+  const archived = !!site.archivedAt;
   return (
-    <div className="relative overflow-hidden rounded-[1.25rem] border border-primary/10 bg-card/90 p-5 shadow-sm shadow-slate-950/5">
-      <div className="absolute inset-x-0 top-0 h-1 bg-gradient-to-r from-[#34657f] via-[#b7dd79] to-[#fdb71a]" />
-      <div className="flex items-start justify-between gap-4">
-        <div className="flex h-11 w-11 items-center justify-center rounded-md border border-primary/20 bg-primary/10 shadow-sm">
-          {icon}
-        </div>
-        <div className="text-right">
-          <p className="text-[0.72rem] font-semibold uppercase tracking-[0.18em] text-muted-foreground">
-            {label}
-          </p>
-          <p className="mt-1 text-3xl font-bold font-display tracking-tight text-foreground">
-            {value}
-          </p>
-        </div>
-      </div>
-      <p className="mt-4 text-sm leading-6 text-muted-foreground">{description}</p>
-    </div>
-  );
-}
-
-function DetailTile({
-  label,
-  value,
-  caption,
-}: {
-  label: string;
-  value: React.ReactNode;
-  caption?: React.ReactNode;
-}) {
-  return (
-    <div className="rounded-[1rem] border border-border/60 bg-background/70 p-3">
-      <p className="text-[0.7rem] font-semibold uppercase tracking-[0.18em] text-muted-foreground">
-        {label}
-      </p>
-      <div className="mt-2 text-sm font-medium text-foreground">{value}</div>
-      {caption && <p className="mt-1 text-xs leading-5 text-muted-foreground">{caption}</p>}
-    </div>
-  );
-}
-
-function SiteDetails({ site, archived }: { site: PublicSite; archived?: boolean }) {
-  const eGaugeConfig = site.scraperType === "egauge"
-    ? parseEGaugeProviderConfig(site.providerConfig)
-    : null;
-  const systemSize = getSystemSizeLabel(site);
-
-  return (
-    <div className="space-y-4">
-      <div className="grid gap-3 sm:grid-cols-2">
-        {!archived && (
-          <DetailTile
-            label="Status"
-            value={
-              <StatusBadge health={site.health}
-                status={site.status as "idle" | "scraping" | "error"}
-                lastError={site.lastError}
-                lastSyncedAt={site.lastSyncedAt}
-              />
-            }
-          />
-        )}
-
-        <DetailTile
-          label={archived ? "Archived On" : "Last Synced"}
-          value={archived && site.archivedAt ? format(new Date(site.archivedAt), "MMM d, yyyy") : formatSyncRelative(site.lastSyncedAt)}
-          caption={archived ? undefined : formatSyncExact(site.lastSyncedAt)}
-        />
-
-        <DetailTile
-          label="Portal Type"
-          value={formatScraperLabel(site.scraperType)}
-        />
-
-        {systemSize && (
-          <DetailTile
-            label="System Size"
-            value={systemSize}
-          />
-        )}
-      </div>
-
-      {(site.siteIdentifier || site.credentialKey || (eGaugeConfig && eGaugeConfig.selectedRegisters.length > 0)) && (
-        <div className="flex flex-wrap gap-2">
-          {site.siteIdentifier && (
-            <Badge variant="secondary" className="rounded-full px-3 py-1 text-xs">
-              <Hash className="mr-1 h-3 w-3" />
-              {site.siteIdentifier}
-            </Badge>
-          )}
-
-          {site.credentialKey && (
-            <Badge variant="secondary" className="rounded-full px-3 py-1 text-xs">
-              <Key className="mr-1 h-3 w-3" />
-              {site.credentialKey}
-            </Badge>
-          )}
-
-          {eGaugeConfig && eGaugeConfig.selectedRegisters.length > 0 && (
-            <Badge variant="secondary" className="rounded-full px-3 py-1 text-xs">
-              <Sun className="mr-1 h-3 w-3" />
-              {eGaugeConfig.selectedRegisters.length} register{eGaugeConfig.selectedRegisters.length === 1 ? "" : "s"}
-            </Badge>
-          )}
-        </div>
-      )}
-
-      {site.lastError && site.status === "error" && (
-        <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-700">
-          {site.lastError}
-        </div>
-      )}
-
-      <InverterPanel site={site} />
-
-      {site.notes && (
-        <div className="rounded-2xl border border-border/60 bg-background/70 p-4">
-          <p className="text-[0.7rem] font-semibold uppercase tracking-[0.18em] text-muted-foreground">
-            Notes
-          </p>
-          <p className="mt-2 text-sm leading-6 text-foreground" data-testid={`text-site-notes-${site.id}`}>
-            {site.notes}
-          </p>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function EmptyState({
-  title,
-  description,
-}: {
-  title: string;
-  description: string;
-}) {
-  return (
-    <div className="col-span-full rounded-[2rem] border border-dashed border-border bg-card/60 px-6 py-16 text-center">
-      <div className="mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-muted">
-        <Sun className="h-8 w-8 text-muted-foreground" />
-      </div>
-      <h3 className="text-lg font-semibold text-foreground">{title}</h3>
-      <p className="mx-auto mt-2 max-w-sm text-muted-foreground">
-        {description}
-      </p>
+    <div className="col-start-2 row-span-2 row-start-1 flex items-center justify-end gap-1 md:col-start-5 md:row-span-1">
+      <Button variant="outline" className="min-h-11 rounded-lg px-2 md:min-h-9 md:px-3"
+        data-testid={(archived ? "button-restore-site-" : "button-edit-site-") + site.id}
+        aria-label={(archived ? "Restore " : "Edit ") + site.name}
+        onClick={archived ? () => confirm("restore") : edit} disabled={archived && busy}>
+        {archived ? <RotateCcw /> : <Pencil />}<span className="hidden min-[390px]:inline">{archived ? "Restore" : "Edit"}</span>
+      </Button>
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button variant="ghost" size="icon" className="size-11 md:size-9" aria-label={"More actions for " + site.name}><Ellipsis /></Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="min-w-52 rounded-lg [&_[role=menuitem]]:min-h-11 [&_[role=menuitem]]:gap-2 md:[&_[role=menuitem]]:min-h-9">
+          {!archived && <>
+            <DropdownMenuItem disabled={busy} onSelect={() => sync.mutate(site.id)}><RefreshCw />Sync now</DropdownMenuItem>
+            <DropdownMenuItem asChild><Link href={sitePath(site.id, true)}><ChartColumn />View production</Link></DropdownMenuItem>
+            <DropdownMenuItem asChild><Link href={sitePath(site.id, true) + "&section=inverters"}><Zap />View inverters</Link></DropdownMenuItem>
+          </>}
+          {isUsableUrl(site.url) && <DropdownMenuItem asChild>
+            <a href={site.url} target="_blank" rel="noreferrer"><ExternalLink />Open portal</a>
+          </DropdownMenuItem>}
+          <DropdownMenuItem asChild><a href={"/api/readings/export?siteId=" + site.id}><Download />Export CSV</a></DropdownMenuItem>
+          <DropdownMenuSeparator />
+          {archived
+            ? <DropdownMenuItem className="text-destructive focus:text-destructive" disabled={busy} onSelect={() => confirm("delete")}><Trash2 />Delete permanently</DropdownMenuItem>
+            : <DropdownMenuItem disabled={busy} onSelect={() => confirm("archive")}><Archive />Archive site</DropdownMenuItem>}
+        </DropdownMenuContent>
+      </DropdownMenu>
     </div>
   );
 }
 
 export default function Sites() {
-  const { data: sites, isLoading } = useSites({ includeArchived: true });
-  const archiveMutation = useArchiveSite();
-  const deleteMutation = useDeleteSite();
-  const restoreMutation = useRestoreSite();
-  const scrapeMutation = useScrapeSite();
-  const syncClickLocksRef = useRef(new Set<number>());
-
-  const buildExportUrl = (siteId?: number) => {
-    const url = new URL("/api/readings/export", window.location.origin);
-    if (siteId) {
-      url.searchParams.set("siteId", String(siteId));
-    }
-    return url.toString();
-  };
-
-  const activeSites = sites?.filter((site) => !site.archivedAt) ?? [];
-  const archivedSites = (sites?.filter((site) => Boolean(site.archivedAt)) ?? [])
-    .sort((a, b) => new Date(b.archivedAt || 0).getTime() - new Date(a.archivedAt || 0).getTime());
+  const { data: sites = [], isLoading, isError, refetch } = useSites({ includeArchived: true });
+  const [term, setTerm] = useState("");
+  const [filter, setFilter] = useState<Filter>("Active");
+  const [editing, setEditing] = useState<number>();
+  const [confirm, setConfirm] = useState<{ site: PublicSite; action: Action }>();
+  const mutations = { archive: useArchiveSite(), restore: useRestoreSite(), delete: useDeleteSite() };
+  const pending = Object.values(mutations).some(m => m.isPending);
   const now = new Date();
-  const sitesNeedingAttention = activeSites.filter((site) => siteNeedsReview(site, now)).length;
-  const productionIssues = activeSites.filter(site => productionAlert(site.health)).length;
+  const lists = directory(sites, term, now);
+  const selected = sites.find(site => site.id === editing);
+  const archived = filter === "Archived";
 
-  const handleSyncSite = (siteId: number, isBlocked: boolean) => {
-    if (isBlocked || syncClickLocksRef.current.has(siteId)) {
-      return;
+  function search(value: string) {
+    setTerm(value);
+    const results = directory(sites, value, now);
+    if (value.trim() && !results[filter].length) {
+      setFilter(filters.find(key => results[key].length) ?? filter);
     }
+  }
 
-    syncClickLocksRef.current.add(siteId);
-    scrapeMutation.mutate(siteId, {
-      onError: () => {
-        syncClickLocksRef.current.delete(siteId);
-      },
-    });
-  };
-
-  useEffect(() => {
-    for (const siteId of Array.from(syncClickLocksRef.current)) {
-      const site = activeSites.find((activeSite) => activeSite.id === siteId);
-      const isStarting = scrapeMutation.isPending && scrapeMutation.variables === siteId;
-
-      if (!isStarting && site?.status !== "scraping") {
-        syncClickLocksRef.current.delete(siteId);
-      }
+  async function applyAction() {
+    if (!confirm || pending) return;
+    const { action, site } = confirm;
+    try {
+      await mutations[action].mutateAsync(site.id);
+      setEditing(undefined);
+      if (action === "restore") setFilter("Active");
+    } catch {
+      // The mutation supplies the error toast. Refresh stale status before retrying.
+      void refetch();
+    } finally {
+      setConfirm(undefined);
     }
-  }, [activeSites, scrapeMutation.isPending, scrapeMutation.variables]);
-
-  if (isLoading) {
-    return (
-      <Layout>
-        <div className="grid grid-cols-1 gap-6 md:grid-cols-2 xl:grid-cols-3">
-          {[1, 2, 3].map((index) => (
-            <div key={index} className="h-72 animate-pulse rounded-[2rem] bg-muted/20" />
-          ))}
-        </div>
-      </Layout>
-    );
   }
 
   return (
-    <Layout>
-      <div className="space-y-8">
-        <section className="relative overflow-hidden rounded-[1.5rem] border border-primary/20 bg-card/90 p-5 shadow-sm shadow-slate-950/5 backdrop-blur-sm md:p-7">
-          <div className="pointer-events-none absolute inset-x-0 top-0 h-1.5 bg-gradient-to-r from-[#34657f] via-[#b7dd79] to-[#fdb71a]" />
-          <div className="flex flex-col gap-6 xl:flex-row xl:items-end xl:justify-between">
-            <div className="space-y-3">
-              <div className="inline-flex items-center gap-2 rounded-md border border-primary/20 bg-primary/10 px-3 py-1 text-xs font-semibold uppercase tracking-[0.2em] text-primary">
-                Operations
-              </div>
-              <div>
-                <h2 className="text-3xl font-bold font-display tracking-tight text-foreground md:text-4xl">Solar Sites</h2>
-                <p className="mt-2 max-w-2xl text-sm leading-6 text-muted-foreground md:text-base">
-                  Manage active portals, keep archived systems on hand for exports, and make risky actions clearer before you commit them.
-                </p>
-              </div>
-            </div>
-
-            <Suspense
-              fallback={(
-                <Button className="rounded-full px-6" disabled>
-                  Loading form...
-                </Button>
-              )}
-            >
-              <AddSiteDialog />
-            </Suspense>
-          </div>
-
-          <div className="mt-6 grid gap-4 md:grid-cols-2 xl:grid-cols-3">
-            <SummaryCard
-              icon={<Sun className="h-5 w-5 text-[#fdb71a]" />}
-              label="Active Sites"
-              value={activeSites.length}
-              description="Included in dashboard totals and scheduled syncs."
-            />
-            <SummaryCard
-              icon={<AlertCircle className="h-5 w-5 text-rose-500" />}
-              label="Need Attention"
-              value={sitesNeedingAttention}
-              description={
-                sitesNeedingAttention > 0
-                  ? `${productionIssues} with missing or stale production. Check site status for sync errors.`
-                  : "All active portals are currently healthy and recently synced."
-              }
-            />
-            <SummaryCard
-              icon={<Archive className="h-5 w-5 text-slate-500" />}
-              label="Archived"
-              value={archivedSites.length}
-              description="Preserved for export and restore, but kept out of scheduled syncs."
-            />
-          </div>
-        </section>
-
-        <section className="space-y-4">
-          <div className="flex items-center justify-between gap-4">
-            <div>
-              <h3 className="text-xl font-semibold text-foreground">Active Sites</h3>
-              <p className="text-sm text-muted-foreground">Included in dashboard totals and background sync jobs.</p>
-            </div>
-            <Badge variant="secondary" className="rounded-full px-3 py-1">
-              {activeSites.length}
-            </Badge>
-          </div>
-
-          <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
-            {activeSites.map((site) => {
-              const isSyncing = site.status === "scraping" || (scrapeMutation.isPending && scrapeMutation.variables === site.id);
-              const isArchiving = archiveMutation.isPending && archiveMutation.variables === site.id;
-              const isDeleting = deleteMutation.isPending && deleteMutation.variables === site.id;
-              const portalUrl = isUsableUrl(site.url) ? site.url : null;
-
-              return (
-                <div key={site.id}>
-                  <Card className="overflow-hidden rounded-[1.25rem] border-border/60 bg-card/95 shadow-sm shadow-slate-950/5">
-                    <CardHeader className="flex flex-row items-start justify-between gap-4 space-y-0 p-6 pb-4">
-                      <div className="min-w-0 space-y-3">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <h3 className="text-xl font-bold font-display text-foreground">{site.name}</h3>
-                          <Badge variant="secondary" className="rounded-full">
-                            {formatScraperLabel(site.scraperType)}
-                          </Badge>
-                        </div>
-
-                        {portalUrl ? (
-                          <a
-                            href={portalUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-center gap-1 text-sm text-muted-foreground transition-colors hover:text-primary"
-                          >
-                            {getSiteHostname(site.url)}
-                            <ExternalLink className="h-3.5 w-3.5" />
-                          </a>
-                        ) : (
-                          <p className="text-sm text-muted-foreground">Portal launches from the stored site identifier.</p>
-                        )}
-                      </div>
-
-                      <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-md bg-secondary text-base font-bold text-secondary-foreground">
-                        {site.name.charAt(0).toUpperCase()}
-                      </div>
-                    </CardHeader>
-
-                    <CardContent className="space-y-4 p-6 pt-0">
-                      <SiteDetails site={site} />
-                    </CardContent>
-
-                    <CardFooter className="flex flex-col gap-3 border-t border-border/50 bg-muted/10 p-4">
-                      <div className="grid w-full gap-2 sm:grid-cols-3">
-                        <Button
-                          variant="secondary"
-                          className="w-full rounded-xl"
-                          onClick={() => handleSyncSite(site.id, isSyncing || isArchiving || isDeleting)}
-                          disabled={isSyncing || isArchiving || isDeleting}
-                        >
-                          <RefreshCw className={`h-4 w-4 ${isSyncing ? "animate-spin" : ""}`} />
-                          {isSyncing ? "Syncing..." : "Sync Now"}
-                        </Button>
-
-                        <Button asChild variant="outline" className="w-full rounded-xl">
-                          <a href={buildExportUrl(site.id)}>
-                            <Download className="h-4 w-4" />
-                            Export CSV
-                          </a>
-                        </Button>
-
-                        <Suspense
-                          fallback={(
-                            <Button
-                              variant="outline"
-                              className="w-full rounded-xl"
-                              disabled
-                              data-testid={`button-edit-site-${site.id}`}
-                            >
-                              <Pencil className="h-4 w-4" />
-                              Loading Form...
-                            </Button>
-                          )}
-                        >
-                          <EditSiteDialog
-                            site={site}
-                            trigger={
-                              <Button
-                                variant="outline"
-                                className="w-full rounded-xl"
-                                data-testid={`button-edit-site-${site.id}`}
-                              >
-                                <Pencil className="h-4 w-4" />
-                                Edit Site
-                              </Button>
-                            }
-                          />
-                        </Suspense>
-                      </div>
-
-                      <div className="flex w-full flex-col gap-2 sm:flex-row sm:justify-end">
-                        <AlertDialog>
-                          <AlertDialogTrigger asChild>
-                            <Button
-                              variant="ghost"
-                              className="rounded-xl text-primary hover:bg-[#fdb71a]/15 hover:text-primary"
-                              disabled={isSyncing || isArchiving || isDeleting}
-                            >
-                              <Archive className="h-4 w-4" />
-                              Archive Site
-                            </Button>
-                          </AlertDialogTrigger>
-                          <AlertDialogContent className="rounded-2xl">
-                            <AlertDialogHeader>
-                              <AlertDialogTitle>Archive this site?</AlertDialogTitle>
-                              <AlertDialogDescription>
-                                This removes <strong>{site.name}</strong> from the dashboard and scheduled syncs, but keeps its stored history so you can restore or export it later.
-                              </AlertDialogDescription>
-                            </AlertDialogHeader>
-                            <AlertDialogFooter>
-                              <AlertDialogCancel className="rounded-xl">Cancel</AlertDialogCancel>
-                              <AlertDialogAction
-                                onClick={() => archiveMutation.mutate(site.id)}
-                                className="rounded-xl bg-[#fdb71a] text-[#101820] hover:bg-[#fdb71a]/90"
-                              >
-                                Archive
-                              </AlertDialogAction>
-                            </AlertDialogFooter>
-                          </AlertDialogContent>
-                        </AlertDialog>
-
-                        <AlertDialog>
-                          <AlertDialogTrigger asChild>
-                            <Button
-                              variant="ghost"
-                              className="rounded-xl text-rose-600 hover:bg-rose-50 hover:text-rose-700"
-                              disabled={isSyncing || isArchiving || isDeleting}
-                            >
-                              <Trash2 className="h-4 w-4" />
-                              Delete Site
-                            </Button>
-                          </AlertDialogTrigger>
-                          <AlertDialogContent className="rounded-2xl">
-                            <AlertDialogHeader>
-                              <AlertDialogTitle>Delete this site permanently?</AlertDialogTitle>
-                              <AlertDialogDescription>
-                                This will delete the configuration for <strong>{site.name}</strong> and remove all of its stored historical readings.
-                              </AlertDialogDescription>
-                            </AlertDialogHeader>
-                            <AlertDialogFooter>
-                              <AlertDialogCancel className="rounded-xl">Cancel</AlertDialogCancel>
-                              <AlertDialogAction
-                                onClick={() => deleteMutation.mutate(site.id)}
-                                className="rounded-xl bg-red-500 hover:bg-red-600"
-                              >
-                                Delete
-                              </AlertDialogAction>
-                            </AlertDialogFooter>
-                          </AlertDialogContent>
-                        </AlertDialog>
-                      </div>
-                    </CardFooter>
-                  </Card>
-                </div>
-              );
-            })}
-
-            {activeSites.length === 0 && archivedSites.length === 0 && (
-              <EmptyState
-                title="No Sites Configured"
-                description="Add your first solar portal to start tracking your energy production."
-              />
-            )}
-
-            {activeSites.length === 0 && archivedSites.length > 0 && (
-              <EmptyState
-                title="No Active Sites"
-                description="All current sites are archived. Restore one below or add a new portal to resume syncing."
-              />
-            )}
-          </div>
-        </section>
-
-        {archivedSites.length > 0 && (
-          <section className="space-y-4">
-            <div className="flex items-center justify-between gap-4">
-              <div>
-                <h3 className="text-xl font-semibold text-foreground">Archived Sites</h3>
-                <p className="text-sm text-muted-foreground">Historical readings are preserved here, but archived portals stay out of active syncs.</p>
-              </div>
-              <Badge variant="outline" className="rounded-full px-3 py-1">
-                {archivedSites.length}
-              </Badge>
-            </div>
-
-            <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
-              {archivedSites.map((site) => {
-                const isRestoring = restoreMutation.isPending && restoreMutation.variables === site.id;
-                const isDeleting = deleteMutation.isPending && deleteMutation.variables === site.id;
-                const portalUrl = isUsableUrl(site.url) ? site.url : null;
-
-                return (
-                  <div key={site.id}>
-                    <Card className="overflow-hidden rounded-[1.25rem] border-border/60 bg-card/80 shadow-sm shadow-slate-950/5">
-                      <CardHeader className="flex flex-row items-start justify-between gap-4 space-y-0 p-6 pb-4">
-                        <div className="min-w-0 space-y-3">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <h3 className="text-xl font-bold font-display text-foreground">{site.name}</h3>
-                            <Badge variant="secondary" className="rounded-full">Archived</Badge>
-                          </div>
-
-                          {portalUrl ? (
-                            <a
-                              href={portalUrl}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex items-center gap-1 text-sm text-muted-foreground transition-colors hover:text-primary"
-                            >
-                              {getSiteHostname(site.url)}
-                              <ExternalLink className="h-3.5 w-3.5" />
-                            </a>
-                          ) : (
-                            <p className="text-sm text-muted-foreground">Portal URL unavailable</p>
-                          )}
-                        </div>
-
-                        <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-md bg-muted text-base font-bold text-muted-foreground">
-                          {site.name.charAt(0).toUpperCase()}
-                        </div>
-                      </CardHeader>
-
-                      <CardContent className="space-y-4 p-6 pt-0">
-                        <SiteDetails site={site} archived />
-                      </CardContent>
-
-                      <CardFooter className="flex flex-col gap-3 border-t border-border/50 bg-muted/10 p-4">
-                        <div className="grid w-full gap-2 sm:grid-cols-2">
-                          <Button asChild variant="outline" className="w-full rounded-xl">
-                            <a href={buildExportUrl(site.id)}>
-                              <Download className="h-4 w-4" />
-                              Export CSV
-                            </a>
-                          </Button>
-
-                          <Button
-                            variant="secondary"
-                            className="w-full rounded-xl"
-                            onClick={() => restoreMutation.mutate(site.id)}
-                            disabled={isRestoring || isDeleting}
-                          >
-                            <RotateCcw className="h-4 w-4" />
-                            {isRestoring ? "Restoring..." : "Restore Site"}
-                          </Button>
-                        </div>
-
-                        <div className="flex w-full justify-end">
-                          <AlertDialog>
-                            <AlertDialogTrigger asChild>
-                              <Button
-                                variant="ghost"
-                                className="rounded-xl text-rose-600 hover:bg-rose-50 hover:text-rose-700"
-                                disabled={isRestoring || isDeleting}
-                              >
-                                <Trash2 className="h-4 w-4" />
-                                Delete Permanently
-                              </Button>
-                            </AlertDialogTrigger>
-                            <AlertDialogContent className="rounded-2xl">
-                              <AlertDialogHeader>
-                                <AlertDialogTitle>Delete archived site permanently?</AlertDialogTitle>
-                                <AlertDialogDescription>
-                                  This will remove <strong>{site.name}</strong> and permanently erase all of its stored historical readings.
-                                </AlertDialogDescription>
-                              </AlertDialogHeader>
-                              <AlertDialogFooter>
-                                <AlertDialogCancel className="rounded-xl">Cancel</AlertDialogCancel>
-                                <AlertDialogAction
-                                  onClick={() => deleteMutation.mutate(site.id)}
-                                  className="rounded-xl bg-red-500 hover:bg-red-600"
-                                >
-                                  Delete
-                                </AlertDialogAction>
-                              </AlertDialogFooter>
-                            </AlertDialogContent>
-                          </AlertDialog>
-                        </div>
-                      </CardFooter>
-                    </Card>
-                  </div>
-                );
-              })}
-            </div>
-          </section>
-        )}
+    <Layout search={
+      <label className="flex h-10 w-[clamp(5rem,calc(100vw-14.5rem),15rem)] items-center gap-2 rounded-lg border border-white/15 bg-white/[.08] px-2 focus-within:ring-2 focus-within:ring-white sm:w-48 lg:w-64">
+        <Search className="hidden size-4 shrink-0 min-[380px]:block" />
+        <input type="search" aria-label="Search sites" placeholder="Search sites" autoComplete="off"
+          className="min-w-0 flex-1 bg-transparent text-base outline-none placeholder:text-white/85 sm:text-sm"
+          value={term} onChange={e => search(e.target.value)} />
+      </label>
+    }>
+      <div className="mb-5 flex items-center justify-between gap-2">
+        <h1 className="font-sans text-2xl font-bold tracking-tight sm:text-3xl">Manage sites</h1>
+        <Suspense fallback={<Button disabled>Add site</Button>}>
+          <AddSiteDialog onAdded={() => { setFilter("Active"); setTerm(""); }} />
+        </Suspense>
       </div>
+      {isError && <Button className="mb-4" variant="outline" onClick={() => refetch()}>Unable to refresh sites. Retry</Button>}
+      {isLoading ? <p role="status">Loading sites…</p> : (!isError || sites.length > 0) && (
+        <section className="overflow-hidden rounded-xl border bg-card shadow-sm" aria-label="Site directory">
+          <div role="group" aria-label="Filter sites" className="flex justify-between gap-1 border-b px-2 text-xs sm:justify-start sm:gap-7 sm:px-5 sm:text-base">
+            {filters.map(key => (
+              <button key={key} aria-pressed={filter === key} onClick={() => setFilter(key)}
+                className={cn("flex min-h-12 items-center gap-1 border-b-2 font-semibold sm:min-h-14 sm:gap-2",
+                  filter === key ? "border-primary text-primary" : "border-transparent text-muted-foreground hover:text-foreground")}>
+                {key}<span className={cn("rounded-md px-1 py-0.5 text-xs sm:px-1.5", filter === key ? "bg-primary/10" : "bg-muted")}>{lists[key].length}</span>
+              </button>
+            ))}
+          </div>
+          {!lists[filter].length ? (
+            <div role="status" className="px-4 py-12 text-center text-sm">
+              {term.trim() ? <>No matching sites in {filter}. <button className="font-medium text-primary underline" onClick={() => search("")}>Clear search</button></>
+                : archived ? "No archived sites" : filter === "Active" ? "Add a site or restore one from Archived to get started." : "No sites need review"}
+            </div>
+          ) : (
+            <div className={cn(columns, "hidden bg-background py-2 text-xs font-medium text-muted-foreground md:grid")}>
+              <span>Site</span><span>{archived ? "Archived on" : "Status"}</span><span>DC capacity</span><span>Last sync</span><span className="sr-only">Actions</span>
+            </div>
+          )}
+          {lists[filter].map(site => (
+            <div key={site.id} data-testid={"directory-site-" + site.id} className={cn(columns, "border-t py-3 text-sm hover:bg-primary/5")}>
+              <button className="min-w-0 text-left hover:text-primary [overflow-wrap:anywhere]" onClick={() => setEditing(site.id)}>
+                <span className="block font-semibold sm:text-base">{site.name}</span>
+                <span className="block text-xs text-muted-foreground">{formatScraperLabel(site.scraperType)}</span>
+              </button>
+              <div>{site.archivedAt ? <span className="text-xs text-muted-foreground sm:text-sm">
+                <span className="md:hidden">Archived </span>{format(new Date(site.archivedAt), "MMM d, yyyy")}
+              </span> : <SiteStatus site={site} now={now} />}</div>
+              <span className="text-xs tabular-nums sm:text-sm">{site.dcCapacityKw != null
+                ? <>{site.dcCapacityKw} kW<span className="md:hidden"> DC</span></>
+                : <><span className="md:hidden">DC capacity </span>—</>}</span>
+              <span className="text-right text-xs text-muted-foreground sm:text-sm md:text-left">
+                {site.lastSyncedAt ? <>
+                  <span className="md:hidden">Last sync </span>
+                  <time dateTime={new Date(site.lastSyncedAt).toISOString()} title={new Date(site.lastSyncedAt).toLocaleString()}>
+                    {formatDistanceToNow(new Date(site.lastSyncedAt), { addSuffix: true })}
+                  </time>
+                </> : "Never synced"}
+              </span>
+              <SiteActions site={site} edit={() => setEditing(site.id)} confirm={action => setConfirm({ site, action })} disabled={pending} />
+            </div>
+          ))}
+        </section>
+      )}
+      {selected && <Suspense fallback={<p role="status">Loading site…</p>}>
+        <EditSiteDialog key={selected.id} site={selected} onClose={() => setEditing(undefined)}
+          onArchive={() => setConfirm({ site: selected, action: "archive" })}
+          onRestore={() => setConfirm({ site: selected, action: "restore" })}
+          onDelete={() => setConfirm({ site: selected, action: "delete" })} />
+      </Suspense>}
+      <AlertDialog open={!!confirm} onOpenChange={open => { if (!open && !pending) setConfirm(undefined); }}>
+        {confirm && <AlertDialogContent className="w-[94vw] rounded-xl sm:rounded-xl">
+          <AlertDialogHeader>
+            <AlertDialogTitle className="font-sans text-xl tracking-tight [overflow-wrap:anywhere]">
+              {confirmations[confirm.action][0]} · {confirm.site.name}
+            </AlertDialogTitle>
+            <AlertDialogDescription>{confirmations[confirm.action][1]}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={pending}>Cancel</AlertDialogCancel>
+            <AlertDialogAction disabled={pending} className={cn(confirm.action === "delete" && "bg-destructive text-destructive-foreground hover:bg-destructive/90")}
+              onClick={event => { event.preventDefault(); applyAction(); }}>
+              {confirmations[confirm.action][0]}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>}
+      </AlertDialog>
     </Layout>
   );
 }

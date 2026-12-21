@@ -46,9 +46,9 @@ export interface IStorage {
   createSite(site: InsertSite): Promise<Site>;
   updateSite(id: number, updates: Partial<Site>): Promise<Site>;
   claimSiteForScrape(id: number, staleBefore?: Date): Promise<Site | undefined>;
-  archiveSite(id: number): Promise<Site>;
+  archiveSite(id: number): Promise<Site | undefined>;
   restoreSite(id: number): Promise<Site>;
-  deleteSite(id: number): Promise<void>;
+  deleteArchivedSite(id: number): Promise<boolean>;
 
   // Readings
   getReadings(
@@ -142,8 +142,8 @@ export class DatabaseStorage implements IStorage {
     return claimed ? decryptSiteCredentials(claimed) : undefined;
   }
 
-  async archiveSite(id: number): Promise<Site> {
-    return this.updateSite(id, {
+  async archiveSite(id: number): Promise<Site | undefined> {
+    return this.editIdleSite(id, {
       archivedAt: new Date(),
       status: "idle",
       lastError: null,
@@ -156,10 +156,16 @@ export class DatabaseStorage implements IStorage {
     });
   }
 
-  async deleteSite(id: number): Promise<void> {
-    await db.transaction(async (tx) => {
+  async deleteArchivedSite(id: number): Promise<boolean> {
+    return db.transaction(async (tx) => {
+      // Hold the site lock through cleanup so a concurrent restore cannot lose history.
+      const [archived] = await tx.select({ id: sites.id }).from(sites)
+        .where(and(eq(sites.id, id), isNotNull(sites.archivedAt), ne(sites.status, "scraping")))
+        .for("update");
+      if (!archived) return false;
       await tx.delete(readings).where(eq(readings.siteId, id));
       await tx.delete(sites).where(eq(sites.id, id));
+      return true;
     });
   }
 

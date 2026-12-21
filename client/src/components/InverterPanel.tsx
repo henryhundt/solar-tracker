@@ -5,16 +5,6 @@ import type { PublicSite } from "@shared/schema";
 import type { InverterOverview, InverterReading } from "@shared/inverters";
 import { apiRequest } from "@/lib/queryClient";
 
-export function InverterPanel({ site }: { site: PublicSite }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <details className="rounded-2xl border p-4" onToggle={event => setOpen(event.currentTarget.open)}>
-      <summary className="cursor-pointer font-semibold">Inverter performance</summary>
-      {open && <InverterReadings site={site} />}
-    </details>
-  );
-}
-
 export function InverterReadings({ site }: { site: PublicSite }) {
   const url = `/api/sites/${site.id}/inverters`;
   const query = useQuery<InverterOverview[]>({

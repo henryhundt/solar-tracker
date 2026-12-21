@@ -1,4 +1,4 @@
-import test, { after } from "node:test";
+import test, { after, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import express from "express";
 import { createServer } from "node:http";
@@ -25,8 +25,7 @@ async function fixture(name: string) {
   return site;
 }
 
-test("concurrent claims, edits, external replays, ordered faults, site-local totals and mounted panel refresh", async t => {
-  const site = await fixture("Production fixture");
+async function startApp(t: TestContext) {
   const app = express();
   app.use(express.json());
   const server = createServer(app);
@@ -36,7 +35,123 @@ test("concurrent claims, edits, external replays, ordered faults, site-local tot
   t.after(() => {server.closeAllConnections(); server.close();});
   const address = server.address();
   if (!address || typeof address === "string") throw Error("Test server missing");
-  const base = "http://127.0.0.1:" + address.port;
+  return "http://127.0.0.1:" + address.port;
+}
+
+test("site directory edits, links to inverters and protects history through archive and restore", async t => {
+  const site = await storage.createSite({
+    name:"Directory fixture", scraperType:"solaredge_api", siteIdentifier:"456789",
+    url:"https://example.org/", timezone:"America/Chicago", apiKey:"test-key",
+  });
+  ids.push(site.id);
+  await storage.addReadings([{ siteId:site.id, timestamp:new Date(), energyWh:500, powerW:500 }]);
+  const base = await startApp(t);
+  const path = base + "/api/sites/" + site.id;
+  const rejectDelete = async () => {
+    const response = await fetch(path, { method:"DELETE" });
+    assert.equal(response.status,409);
+    assert.match((await response.json()).message,/archive/i);
+    assert.equal((await storage.getReadingBounds(site.id)).count,1);
+  };
+  await rejectDelete();
+
+  const browser = await chromium.launch({headless:true});
+  t.after(()=>browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(8000);
+  const button = (name:string | RegExp) => page.getByRole("button",{name,exact:typeof name === "string"});
+  const item = (name:string) => page.getByRole("menuitem",{name});
+  const tab = (name:string) => page.getByRole("tab",{name});
+  const fits = async () => assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.goto(base, {waitUntil:"domcontentloaded"});
+  await page.getByRole("navigation",{name:"Main"}).getByText("Manage sites").click();
+  const search = page.getByRole("searchbox",{name:"Search sites"});
+  await search.fill("456789");
+  const row = page.getByTestId("directory-site-"+site.id);
+  await row.waitFor();
+  assert.equal(await page.getByTestId(/^directory-site-/).count(),1);
+  await button(/^Needs review/).click();
+  await row.getByText(site.name).click();
+  await page.getByTestId("input-edit-dc-capacity-kw").fill("125.5");
+  await tab("Connection").click();
+  await page.getByText("Monitoring Provider",{exact:true}).waitFor();
+  assert.equal(await page.locator("#edit-apiKey").inputValue(),"");
+  await tab("Notes").click();
+  await page.getByTestId("input-edit-site-notes").fill("Service visit");
+  await button("Save changes").click();
+  await row.getByText(/125.5 kW/).waitFor();
+  const saved = await storage.getSite(site.id);
+  assert.equal(saved?.apiKey,"test-key");
+  assert.equal(saved?.notes,"Service visit");
+  assert.equal(saved?.acCapacityKw,null);
+  const menu = button("More actions for "+site.name);
+  await menu.click();
+  assert.equal(await item("Delete permanently").count(),0);
+  await item("View inverters").click();
+  await page.locator("#inverters:focus").waitFor();
+  assert.equal(new URL(page.url()).searchParams.get("site"),String(site.id));
+  await page.setViewportSize({width:360,height:760});
+  await page.getByRole("navigation",{name:"Main"}).getByText("Manage sites").click();
+  await row.waitFor();
+  await fits();
+  await button("Add site").click();
+  await page.getByRole("combobox",{name:"Monitoring Provider"}).click();
+  await page.getByRole("option",{name:/SMA Sunny Portal/}).click();
+  await tab("Site details").click();
+  await fits();
+  await page.getByTestId("input-name").fill("Added SMA fixture");
+  await button("Add site").click();
+  await page.getByText(/Enter the numeric SMA system ID/).waitFor();
+  await page.getByTestId("input-site-identifier").fill("9001234");
+  await page.getByTestId("input-username").fill("fixture");
+  await page.getByTestId("input-password").fill("test-only");
+  const created = page.waitForResponse(r => r.url().endsWith("/api/sites") && r.request().method() === "POST");
+  await button("Add site").click();
+  const response = await created;
+  assert.equal(response.status(),201);
+  const added = await response.json();
+  ids.push(added.id);
+  assert.equal(added.scraperType,"sma_browser");
+  await button("Edit Added SMA fixture").waitFor();
+  await menu.click();
+  await item("Archive site").click();
+  await button("Archive site").click();
+  await row.waitFor({state:"detached"});
+  assert.equal(await storage.claimSiteForScrape(site.id),undefined);
+  assert.ok(!(await storage.getSites()).some(s => s.id === site.id));
+  await search.fill("Directory fixture");
+  await row.getByText(site.name).click();
+  assert.equal(await page.locator("#edit-name").getAttribute("readonly"),"");
+  await tab("Notes").click();
+  assert.equal(await page.getByTestId("input-edit-site-notes").inputValue(),"Service visit");
+  const csv = await page.getByRole("link",{name:"Export CSV"}).getAttribute("href");
+  assert.equal(csv,"/api/readings/export?siteId="+site.id);
+  assert.equal((await (await fetch(base+csv)).text()).trim().split("\n").length,2);
+  await button("Restore").click();
+  await button("Restore site").click();
+  await button("Edit "+site.name).waitFor();
+  await rejectDelete();
+  await menu.click();
+  await item("Archive site").click();
+  await button("Archive site").click();
+  await row.waitFor({state:"detached"});
+  await button(/^Archived/).click();
+  await menu.click();
+  await item("Delete permanently").click();
+  await page.getByRole("alertdialog").getByText(/cannot be undone/).waitFor();
+  await button("Cancel").click();
+  assert.equal((await storage.getReadingBounds(site.id)).count,1);
+  await menu.click();
+  await item("Delete permanently").click();
+  await button("Delete permanently").click();
+  await row.waitFor({state:"detached"});
+  assert.equal(await storage.getSite(site.id),undefined);
+  assert.equal((await storage.getReadingBounds(site.id)).count,0);
+});
+
+test("concurrent claims, edits, external replays, ordered faults, site-local totals and mounted panel refresh", async t => {
+  const site = await fixture("Production fixture");
+  const base = await startApp(t);
   const path = base + "/api/sites/" + site.id;
   const send = (url: string,data: unknown,method="POST") => fetch(url,{method,
     headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
