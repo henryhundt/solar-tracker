@@ -58,9 +58,11 @@ export async function scrapeSmaBrowser(site: Site, username: string, password: s
         await readSmaInverters(page, id, saveInverters, saveFaults, unavailable).catch(() => { unavailable?.(); console.warn(`[SMA] Device inventory unavailable for site ${site.id}`); });
       }
       return readings;
-    } catch {
+    } catch (error) {
       const diagnostics = await collectSmaDiagnostics(page).catch(() => ({ unavailable: true }));
-      throw new Error(`SMA chart read failed. Diagnostics: ${JSON.stringify({ ...diagnostics, network: network.snapshot() })}`);
+      const reason = error instanceof Error && error.name === "TimeoutError" ? "timeout"
+        : error instanceof Error && error.message === NO_READINGS ? "no-readings" : "chart-or-validation";
+      throw new Error(`SMA chart read failed. Diagnostics: ${JSON.stringify({ reason, ...diagnostics, network: network.snapshot() })}`);
     }
   } finally {
     await browser.close();
@@ -117,7 +119,7 @@ async function waitForSmaEnergyView(page: Page, timeoutMs: number): Promise<void
     // Empty initial views may retain a stale spinner. This gate only permits
     // date navigation; individual months still require validated measurements.
     return !!region && (/Total yield\s*\[kWh\]/.test(region.textContent ?? "")
-      || /no data available/i.test(document.body.innerText));
+      || /no data available/i.test((region as HTMLElement).innerText));
   }, undefined, { timeout: timeoutMs });
 }
 
@@ -137,6 +139,8 @@ async function selectChoice(page: Page, control: Locator, label: string): Promis
   await page.getByRole("option", { name: label, exact: true }).click();
   await control.filter({ hasText: new RegExp(`^${label}$`) }).waitFor({ state: "visible" });
 }
+
+const NO_READINGS = "SMA returned no dated production readings in the requested history window.";
 
 export async function readSmaDailyHistory(page: Page, site: Pick<Site, "id" | "timezone">, window: HistoryWindow, timeoutMs = 30_000): Promise<SmaReading[]> {
   // Desktop uses tabs; compact layouts use a resolution dropdown.
@@ -180,14 +184,21 @@ export async function readSmaDailyHistory(page: Page, site: Pick<Site, "id" | "t
       // SMA retains the previous table during async chart updates, even after
       // the date selector changes. Require energy units and matching row dates.
       const currentMonth = calendarDate(new Date(), site.timezone).slice(0, 7);
-      const state = await page.waitForFunction(({ month, year, allowEmpty }) => {
+      // SMA can briefly show "No data available" before the month request
+      // finishes. Give dated rows priority, even without a visible spinner.
+      // A current-month-only refresh cannot succeed with zero rows. Let it
+      // time out so the existing one-reload recovery can try the chart again.
+      const allowEmpty = monthKey === currentMonth && startDate.slice(0, 7) < currentMonth;
+      const emptyAfter = allowEmpty ? await page.evaluate(ms => performance.now() + ms, timeoutMs * 0.9) : 0;
+      const state = await page.waitForFunction(({ month, year, allowEmpty, emptyAfter }) => {
         const region = Array.from(document.querySelectorAll('[role="region"]')).find(element =>
           element.getAttribute("aria-label") === "Details"
           || (element.getAttribute("aria-labelledby") ?? "").split(/\s+/).map(id => document.getElementById(id)?.textContent ?? "").join(" ").trim() === "Details");
         if (!region) return false;
         if (region.getAttribute("aria-busy") === "true" || Array.from(region.querySelectorAll('[aria-busy="true"], [role="progressbar"]')).some(element => element.getClientRects().length > 0 && getComputedStyle(element).visibility !== "hidden")) return false;
         const table = region.querySelector('table, [role="table"]');
-        if (!table) return allowEmpty && /no data available/i.test(region.textContent ?? "") ? "empty" : false;
+        if (!table) return allowEmpty && performance.now() >= emptyAfter
+          && /no data available/i.test((region as HTMLElement).innerText) ? "empty" : false;
         const rows = Array.from(table.querySelectorAll('tr, [role="row"]'));
         if (!rows[0]?.textContent?.match(/Total yield\s*\[kWh\]/)) return false;
         const data = rows.slice(1);
@@ -196,7 +207,7 @@ export async function readSmaDailyHistory(page: Page, site: Pick<Site, "id" | "t
           const match = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(text);
           return match && +match[1] === month && +match[3] === year;
         });
-      }, { month: MONTHS.indexOf(month) + 1, year: +year, allowEmpty: monthKey === currentMonth }, { timeout: timeoutMs });
+      }, { month: MONTHS.indexOf(month) + 1, year: +year, allowEmpty, emptyAfter }, { timeout: timeoutMs });
       const empty = await state.jsonValue() === "empty";
       await state.dispose();
       if (empty) continue;
@@ -221,7 +232,7 @@ export async function readSmaDailyHistory(page: Page, site: Pick<Site, "id" | "t
       }));
     }
   }
-  if (!result.length) throw new Error("SMA returned no dated production readings in the requested history window.");
+  if (!result.length) throw new Error(NO_READINGS);
   return result;
 }
 
