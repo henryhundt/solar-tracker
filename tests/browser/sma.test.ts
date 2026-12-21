@@ -253,6 +253,53 @@ for (const recover of [true, false]) {
   });
 }
 
+test("SMA waits through a temporary empty current month without a spinner", async () => {
+  const page = await browser.newPage();
+  const now = new Date();
+  const month = now.toLocaleString("en-US", { month: "long", timeZone: "UTC" });
+  const year = now.getUTCFullYear();
+  const date = `${String(now.getUTCMonth() + 1).padStart(2, "0")}/01/${year}`;
+  try {
+    await page.setContent(`
+      <button role="tab" onclick="setTimeout(showRows, 350)">Month</button>
+      <div role="combobox" aria-disabled="true">${month}</div>
+      <div role="combobox" aria-disabled="true">${year}</div>
+      <button aria-expanded="true">Details</button>
+      <div role="region" aria-label="Details" id="details">No data available</div>
+      <script>
+        function showRows() {
+          document.getElementById('details').innerHTML =
+            '<table><tr><th>Total yield [kWh]</th></tr><tr><td>${date}</td><td>198.68</td></tr></table>';
+        }
+      </script>`);
+    const rows = await readSmaDailyHistory(page, { id: 7, timezone: "UTC" }, {
+      start: new Date(Date.UTC(year, now.getUTCMonth(), 1)), end: now,
+    }, 1500);
+    assert.deepEqual(rows.map(row => row.energyWh), [198680]);
+  } finally { await page.close(); }
+});
+
+test("SMA retries a stalled empty chart for a current-month-only refresh", async () => {
+  const { readSmaHistoryWithRecovery } = await import("../../server/scrapers/sma-browser");
+  const page = await browser.newPage();
+  const now = new Date();
+  const date = now.toLocaleDateString("en-US", { timeZone: "UTC", year: "numeric", month: "2-digit", day: "2-digit" });
+  let loads = 0;
+  try {
+    await page.route("**/*", route => route.fulfill({ contentType: "text/html", body: `
+      <button role="tab">Month</button>
+      <div role="combobox" aria-disabled="true">${now.toLocaleString("en-US", { month: "long", timeZone: "UTC" })}</div>
+      <div role="combobox" aria-disabled="true">${now.getUTCFullYear()}</div>
+      <button aria-expanded="true">Details</button>
+      <div role="region" aria-label="Details">${++loads === 1 ? "No data available" :
+        `<table><tr><th>Total yield [kWh]</th></tr><tr><td>${date}</td><td>3.5</td></tr></table>`}</div>` }));
+    await page.goto("https://ennexos.sunnyportal.com/123/monitoring/view-energy-and-power");
+    const rows = await readSmaHistoryWithRecovery(page, { id: 7, timezone: "UTC" }, { start: now, end: now }, "123", 800);
+    assert.equal(loads, 2);
+    assert.deepEqual(rows.map(row => row.energyWh), [3500]);
+  } finally { await page.close(); }
+});
+
 test("SMA empty historical month still fails instead of fabricating zero", async () => {
   const page = await browser.newPage();
   try {
