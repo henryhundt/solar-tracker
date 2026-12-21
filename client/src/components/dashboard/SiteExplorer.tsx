@@ -101,7 +101,7 @@ export function SiteExplorer({ site, sites, reviewCount, all, syncButton, childr
           </section>
           {children}
           <section className="rounded-xl border bg-card p-4 shadow-sm sm:p-5">
-            <h2 className="font-sans text-lg tracking-tight">Inverters</h2>
+            <h2 id="inverters" tabIndex={-1} className="scroll-mt-28 font-sans text-lg tracking-tight">Inverters</h2>
             <InverterReadings key={site.id} site={site} />
           </section>
         </div>

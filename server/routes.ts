@@ -190,7 +190,9 @@ export async function registerRoutes(
       return res.status(409).json({ message: "Wait for the current sync to finish before deleting this site." });
     }
     
-    await storage.deleteSite(id);
+    if (!await storage.deleteArchivedSite(id)) {
+      return res.status(409).json({ message: "Archive this site before permanently deleting it." });
+    }
     res.status(204).send();
   });
 
@@ -206,6 +208,7 @@ export async function registerRoutes(
     }
 
     const archived = await storage.archiveSite(id);
+    if (!archived) return res.status(409).json({ message: "Site unavailable or syncing. Refresh and try again." });
     res.json(serializeSite(archived));
   });
 

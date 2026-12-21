@@ -118,6 +118,14 @@ export default function Dashboard() {
     }
   }, [id]);
 
+  const inverterSite = params.get("section") === "inverters" ? selected?.id : undefined;
+  useEffect(() => {
+    if (!inverterSite || readings.isLoading) return;
+    const heading = document.getElementById("inverters");
+    heading?.focus({ preventScroll: true });
+    heading?.scrollIntoView();
+  }, [inverterSite, readings.isLoading]);
+
   if (siteQuery.isLoading) return <Layout><p role="status">Loading sites…</p></Layout>;
   if (siteQuery.isError && !sites.length) return (
     <Layout><Button variant="outline" onClick={() => siteQuery.refetch()}>Unable to load sites. Retry</Button></Layout>

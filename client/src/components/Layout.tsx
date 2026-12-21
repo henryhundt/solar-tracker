@@ -45,7 +45,7 @@ function SiteSearch() {
   );
 }
 
-export function Layout({ children }: { children: ReactNode }) {
+export function Layout({ children, search }: { children: ReactNode; search?: ReactNode }) {
   const [location] = useLocation();
   const { data: session } = useAuthSession();
   const logout = useLogout();
@@ -70,7 +70,7 @@ export function Layout({ children }: { children: ReactNode }) {
             ))}
           </nav>
           <div className="ml-auto flex items-center gap-2 sm:gap-4">
-            <SiteSearch />
+            {search ?? <SiteSearch />}
             {session?.authEnabled && (
               <DropdownMenu>
                 <DropdownMenuTrigger aria-label="Account" className="grid size-10 place-items-center rounded-full bg-white/15 text-sm font-semibold hover:bg-white/25">
